@@ -556,6 +556,83 @@ def test_cleanup_says_so_when_unlisted_directories_nest_too_deep(tmp_path, sandb
 
 
 @needs_permissions
+def test_cleanup_removes_an_unlisted_directory_without_following_a_swapped_parent(
+        tmp_path, sandboxes, monkeypatch):
+    """The directory above an unlisted one is swapped for a symlink after
+    the handler loosened it and before it is removed. The removal reaches
+    it by name from a parent opened without following a symlink, so what
+    has the same name in the directory the symlink names stays, and
+    cleanup says the sandbox could not be removed."""
+    repo = git_repo(tmp_path, {"m.py": "x = 1\n"})
+    outside = tmp_path / "outside"
+    (outside / "victim").mkdir(parents=True)
+    (outside / "victim" / "f.py").write_text("kept\n", encoding="utf-8")
+    sandbox = prepare_sandbox(repo, "HEAD", parent=sandboxes)
+    above = sandbox.path / "above"
+    victim = above / "victim"
+    victim.mkdir(parents=True)
+    (victim / "f.py").write_text("x\n", encoding="utf-8")
+    victim.chmod(0o000)
+    moved = sandbox.path / "above-real"
+    remove_unlisted = git_guard._remove_unlisted
+    swapped = []
+
+    def swap_then_remove(root, tried, path):
+        if not swapped:
+            swapped.append(path)
+            os.rename(str(above), str(moved))
+            os.symlink(str(outside), str(above))
+        return remove_unlisted(root, tried, path)
+
+    # the loosening pass sees nothing: victim is first met by the removal
+    monkeypatch.setattr(os, "walk", lambda *args, **kwargs: iter(()))
+    monkeypatch.setattr(git_guard, "_remove_unlisted", swap_then_remove)
+    try:
+        with pytest.raises(GitGuardError, match="could not be removed"):
+            sandbox.cleanup()
+
+        assert swapped == [str(victim)]
+        assert (outside / "victim" / "f.py").read_text(encoding="utf-8") == "kept\n"
+    finally:
+        monkeypatch.undo()
+        if os.path.lexists(moved / "victim"):
+            (moved / "victim").chmod(0o755)
+        sandbox.cleanup()
+    assert list(sandboxes.iterdir()) == []
+
+
+@needs_permissions
+def test_cleanup_tries_a_directory_it_cannot_loosen_once(tmp_path, sandboxes, monkeypatch):
+    """A directory that stays unopenable (no fchmodat without follow, or
+    another user's) is handed to the nested removal once, not again each
+    time that removal fails to open it."""
+    repo = git_repo(tmp_path, {"m.py": "x = 1\n"})
+    sandbox = prepare_sandbox(repo, "HEAD", parent=sandboxes)
+    locked = sandbox.path / "locked"
+    locked.mkdir()
+    locked.chmod(0o000)
+    remove_unlisted = git_guard._remove_unlisted
+    calls = []
+
+    def counted(root, tried, path):
+        calls.append(path)
+        return remove_unlisted(root, tried, path)
+
+    monkeypatch.setattr(git_guard, "_loosen", lambda parent, name: None)
+    monkeypatch.setattr(git_guard, "_remove_unlisted", counted)
+    try:
+        with pytest.raises(GitGuardError, match="could not be removed"):
+            sandbox.cleanup()
+
+        assert calls == [str(locked)]
+    finally:
+        monkeypatch.undo()
+        locked.chmod(0o755)
+        sandbox.cleanup()
+    assert list(sandboxes.iterdir()) == []
+
+
+@needs_permissions
 def test_cleanup_never_loosens_the_directory_the_sandbox_is_in(tmp_path, sandboxes):
     """The caller's directory is not the sandbox's to change: made
     read-only, it keeps the clone's root in place, and cleanup says so
