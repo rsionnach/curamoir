@@ -427,6 +427,34 @@ def test_cleanup_removes_a_clone_holding_a_directory_the_agent_locked(tmp_path, 
                 path.chmod(0o755)
 
 
+def _swap_on_first_look(monkeypatch, victim, target):
+    """From now until monkeypatch.undo(), the first os.lstat or os.open of
+    a path named like `victim` renames it to `<victim>-real` and leaves a
+    symlink to `target` in its place. Returns the list the swap is noted
+    in."""
+    real_lstat, real_open = os.lstat, os.open
+    swapped = []
+
+    def swap_first(path):
+        if not swapped and os.path.basename(os.fsdecode(path)) == victim.name:
+            swapped.append(path)
+            os.rename(str(victim), str(victim) + "-real")
+            os.symlink(str(target), str(victim))
+
+    def lstat(path, *args, **kwargs):
+        result = real_lstat(path, *args, **kwargs)
+        swap_first(path)  # after the look: the race cleanup must not lose
+        return result
+
+    def opener(path, *args, **kwargs):
+        swap_first(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os, "open", opener)
+    return swapped
+
+
 @needs_permissions
 @pytest.mark.parametrize("mode", [0o755, 0o000])
 def test_cleanup_never_follows_a_directory_swapped_for_a_symlink(tmp_path, sandboxes,
@@ -443,26 +471,7 @@ def test_cleanup_never_follows_a_directory_swapped_for_a_symlink(tmp_path, sandb
     victim = sandbox.path / "victim"
     victim.mkdir()
     victim.chmod(mode)
-    real_lstat, real_open = os.lstat, os.open
-    swapped = []
-
-    def swap_first(path):
-        if not swapped and os.path.basename(os.fsdecode(path)) == "victim":
-            swapped.append(path)
-            os.rename(str(victim), str(sandbox.path / "victim-real"))
-            os.symlink(str(outside), str(victim))
-
-    def lstat(path, *args, **kwargs):
-        result = real_lstat(path, *args, **kwargs)
-        swap_first(path)  # after the look: the race cleanup must not lose
-        return result
-
-    def opener(path, *args, **kwargs):
-        swap_first(path)
-        return real_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "lstat", lstat)
-    monkeypatch.setattr(os, "open", opener)
+    swapped = _swap_on_first_look(monkeypatch, victim, outside)
     try:
         try:
             sandbox.cleanup()
@@ -477,6 +486,42 @@ def test_cleanup_never_follows_a_directory_swapped_for_a_symlink(tmp_path, sandb
         real = sandbox.path / "victim-real"
         if os.path.lexists(real):
             real.chmod(0o755)
+            sandbox.cleanup()
+
+
+@needs_permissions
+def test_cleanup_removes_what_is_under_a_directory_it_never_loosened(tmp_path, sandboxes,
+                                                                     monkeypatch):
+    """cm-ti8. A locked directory moved aside at cleanup's first look is
+    never seen by the pass that loosens directories, so the removal meets
+    it at mode 000 with a read-only directory and a file under it. All of
+    it goes, and a file of the same name in the directory the symlink
+    names stays."""
+    repo = git_repo(tmp_path, {"m.py": "x = 1\n"})
+    outside = tmp_path / "outside"
+    (outside / "deeper").mkdir(parents=True)
+    (outside / "deeper" / "f.py").write_text("kept\n", encoding="utf-8")
+    sandbox = prepare_sandbox(repo, "HEAD", parent=sandboxes)
+    victim = sandbox.path / "victim"
+    (victim / "deeper").mkdir(parents=True)
+    (victim / "deeper" / "f.py").write_text("x\n", encoding="utf-8")
+    (victim / "deeper").chmod(0o555)
+    victim.chmod(0o000)
+    swapped = _swap_on_first_look(monkeypatch, victim, outside)
+    try:
+        try:
+            sandbox.cleanup()
+        finally:
+            monkeypatch.undo()
+
+        assert swapped
+        assert list(sandboxes.iterdir()) == []
+        assert (outside / "deeper" / "f.py").read_text(encoding="utf-8") == "kept\n"
+    finally:
+        real = sandbox.path / "victim-real"
+        if os.path.lexists(real):
+            real.chmod(0o755)
+            (real / "deeper").chmod(0o755)
             sandbox.cleanup()
 
 
