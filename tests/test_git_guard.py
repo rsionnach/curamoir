@@ -427,6 +427,10 @@ def test_cleanup_removes_a_clone_holding_a_directory_the_agent_locked(tmp_path, 
                 path.chmod(0o755)
 
 
+def _open_descriptors():
+    return len(os.listdir("/dev/fd"))
+
+
 def _swap_on_first_look(monkeypatch, victim, target):
     """From now until monkeypatch.undo(), the first os.lstat or os.open of
     a path named like `victim` renames it to `<victim>-real` and leaves a
@@ -508,6 +512,7 @@ def test_cleanup_removes_what_is_under_a_directory_it_never_loosened(tmp_path, s
     (victim / "deeper").chmod(0o555)
     victim.chmod(0o000)
     swapped = _swap_on_first_look(monkeypatch, victim, outside)
+    before = _open_descriptors()
     try:
         try:
             sandbox.cleanup()
@@ -517,6 +522,7 @@ def test_cleanup_removes_what_is_under_a_directory_it_never_loosened(tmp_path, s
         assert swapped
         assert list(sandboxes.iterdir()) == []
         assert (outside / "deeper" / "f.py").read_text(encoding="utf-8") == "kept\n"
+        assert _open_descriptors() == before  # every parent it opened is closed
     finally:
         real = sandbox.path / "victim-real"
         if os.path.lexists(real):
@@ -587,11 +593,13 @@ def test_cleanup_removes_an_unlisted_directory_without_following_a_swapped_paren
     # the loosening pass sees nothing: victim is first met by the removal
     monkeypatch.setattr(os, "walk", lambda *args, **kwargs: iter(()))
     monkeypatch.setattr(git_guard, "_remove_unlisted", swap_then_remove)
+    before = _open_descriptors()
     try:
         with pytest.raises(GitGuardError, match="could not be removed"):
             sandbox.cleanup()
 
         assert swapped == [str(victim)]
+        assert _open_descriptors() == before  # the refused reach leaves none open
         assert (outside / "victim" / "f.py").read_text(encoding="utf-8") == "kept\n"
     finally:
         monkeypatch.undo()
@@ -630,6 +638,76 @@ def test_cleanup_tries_a_directory_it_cannot_loosen_once(tmp_path, sandboxes, mo
         locked.chmod(0o755)
         sandbox.cleanup()
     assert list(sandboxes.iterdir()) == []
+
+
+@needs_permissions
+def test_cleanup_loosens_the_parent_of_a_directory_it_could_not_look_at(tmp_path, sandboxes,
+                                                                        monkeypatch):
+    """A directory that can be listed but not searched (mode 400), not
+    seen by the loosening pass: the removal lists it and then cannot look
+    at what it holds. The handler loosens it, as the parent of what
+    failed, and the whole sandbox goes."""
+    repo = git_repo(tmp_path, {"m.py": "x = 1\n"})
+    sandbox = prepare_sandbox(repo, "HEAD", parent=sandboxes)
+    listed = sandbox.path / "listed"
+    (listed / "child").mkdir(parents=True)
+    (listed / "child" / "f.py").write_text("x\n", encoding="utf-8")
+    listed.chmod(0o400)
+    monkeypatch.setattr(os, "walk", lambda *args, **kwargs: iter(()))
+    try:
+        try:
+            sandbox.cleanup()
+        finally:
+            monkeypatch.undo()
+
+        assert list(sandboxes.iterdir()) == []
+    finally:
+        if os.path.lexists(listed):
+            listed.chmod(0o755)
+            sandbox.cleanup()
+
+
+@pytest.mark.parametrize("error", [
+    FileNotFoundError(2, "No such file or directory"),
+    OSError("Cannot call rmtree on a symbolic link"),
+    (PermissionError, PermissionError(13, "Permission denied"), None),
+], ids=["gone", "a-symlink", "exc-info-before-3.12"])
+def test_only_a_refused_open_or_listing_is_removed_by_the_handler(tmp_path, monkeypatch, error):
+    """rmtree's handler removes a directory itself only when the open or
+    listing was refused for want of permission. Any other failure there,
+    and the exc_info tuple the handler is given before 3.12, is left for
+    remove_tree's last check: the directory stays and the nested removal
+    is not started."""
+    root = tmp_path / "root"
+    directory = root / "d"
+    directory.mkdir(parents=True)
+    calls = []
+    monkeypatch.setattr(git_guard, "_remove_unlisted", lambda *args: calls.append(args))
+
+    git_guard._retry_removal(str(root), set(), os.open, str(directory), error)
+
+    assert calls == []
+    assert directory.is_dir()
+
+
+@needs_permissions
+def test_make_removable_skips_a_path_it_cannot_reach_without_following(tmp_path):
+    """A component above the directory to loosen that is gone, or is now
+    a symlink, is skipped without an error (remove_tree's last check
+    reports what is left), and what the symlink names keeps its mode."""
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    (outside / "child").mkdir(parents=True)
+    (outside / "child").chmod(0o500)
+    (root / "link").symlink_to(outside)
+    try:
+        assert git_guard._make_removable(str(root), str(root / "gone" / "child")) is None
+        assert git_guard._make_removable(str(root), str(root / "link" / "child")) is None
+
+        assert stat.S_IMODE((outside / "child").stat().st_mode) == 0o500
+    finally:
+        (outside / "child").chmod(0o755)
 
 
 @needs_permissions
