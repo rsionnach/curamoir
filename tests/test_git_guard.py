@@ -526,6 +526,36 @@ def test_cleanup_removes_what_is_under_a_directory_it_never_loosened(tmp_path, s
 
 
 @needs_permissions
+def test_cleanup_says_so_when_unlisted_directories_nest_too_deep(tmp_path, sandboxes,
+                                                                 monkeypatch):
+    """Each directory the loosening pass never saw is removed by a call
+    nested in its parent's, so a chain of them deeper than the
+    interpreter's stack cannot all go. Cleanup says the sandbox could not
+    be removed, as for anything else left; it does not raise
+    RecursionError. The pass is made to see nothing, standing in for
+    directories made after it."""
+    repo = git_repo(tmp_path, {"m.py": "x = 1\n"})
+    sandbox = prepare_sandbox(repo, "HEAD", parent=sandboxes)
+    chain = [sandbox.path / "d"]
+    for _ in range(399):
+        chain.append(chain[-1] / "d")
+    chain[-1].mkdir(parents=True)
+    for directory in reversed(chain):
+        directory.chmod(0o000)
+    monkeypatch.setattr(os, "walk", lambda *args, **kwargs: iter(()))
+    try:
+        with pytest.raises(GitGuardError, match="could not be removed"):
+            sandbox.cleanup()
+    finally:
+        monkeypatch.undo()
+        for directory in chain:
+            if os.path.lexists(directory):
+                directory.chmod(0o755)
+        sandbox.cleanup()
+    assert list(sandboxes.iterdir()) == []
+
+
+@needs_permissions
 def test_cleanup_never_loosens_the_directory_the_sandbox_is_in(tmp_path, sandboxes):
     """The caller's directory is not the sandbox's to change: made
     read-only, it keeps the clone's root in place, and cleanup says so

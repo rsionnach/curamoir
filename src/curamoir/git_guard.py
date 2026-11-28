@@ -608,7 +608,11 @@ def _remove_unlisted(root, tried, path):
     """Remove the directory `path` and what is under it, by its name in its
     parent opened without following a symlink (_open_parent), so a
     component swapped for a symlink is not removed through. What cannot be
-    removed stays for remove_tree's last check."""
+    removed stays for remove_tree's last check.
+
+    Each unlisted directory under this one is removed by a call nested in
+    this one's, so a chain of them deeper than the interpreter's stack
+    ends in RecursionError; what is left then stays for that check too."""
     try:
         parent, name = _open_parent(root, path)
     except OSError:
@@ -620,8 +624,8 @@ def _remove_unlisted(root, tried, path):
 
     try:
         shutil.rmtree(name, dir_fd=parent, onexc=retry)
-    except (OSError, NotImplementedError):
-        pass  # a platform without rmtree by descriptor, or the parent gone
+    except (OSError, NotImplementedError, RecursionError):
+        pass  # no rmtree by descriptor here, the parent gone, or too deep
     finally:
         os.close(parent)
 
