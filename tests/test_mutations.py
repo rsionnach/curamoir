@@ -686,6 +686,52 @@ def test_a_clone_that_cannot_be_made_is_a_worktree_error_and_leaves_nothing(repo
             [worktrees.OWNER_LOCK, worktrees.OWNER_FILE])
 
 
+def test_a_clone_neither_made_nor_removed_is_reported_not_hidden(repo, monkeypatch):
+    """prepare_sandbox only warns when it cannot remove what a failed clone
+    left. The run does not know that directory as a clone, so leaving
+    looks for it: here it is removed (a locked directory in it and all);
+    in the next test's way, when it cannot be, the run directory stays an
+    orphan rather than going under a dot name nothing reports."""
+    head = _git(repo, "rev-parse", "HEAD")
+    real = worktrees.prepare_sandbox
+
+    def made_then_refused(source, base_ref, parent=None, **kwargs):
+        sandbox = real(source, base_ref, parent=parent, **kwargs)
+        (sandbox.path / "locked" / "deeper").mkdir(parents=True)
+        (sandbox.path / "locked").chmod(0o000)
+        raise worktrees.GitGuardError("the clone did not come out as documented")
+
+    monkeypatch.setattr(worktrees, "prepare_sandbox", made_then_refused)
+    with worktrees.RunWorktrees(repo, "cm-x", base=head, head=head) as trees:
+        with pytest.raises(worktrees.WorktreeError, match="a clone could not be made"):
+            trees.clone(head)
+        (left,) = [p for p in trees.directory.iterdir() if p.is_dir()]
+        assert trees.clones == []
+    assert not left.exists() and not trees.directory.exists()
+    assert list((worktrees.worktrees_root(repo) / "cm-x").iterdir()) == []
+
+    monkeypatch.setattr(worktrees, "remove_tree", _refuse_to_remove)
+    with pytest.raises(worktrees.CleanupError, match="could not be removed; delete it by hand"), \
+            worktrees.RunWorktrees(repo, "cm-x", base=head, head=head) as trees, \
+            pytest.raises(worktrees.WorktreeError):
+        trees.clone(head)
+    monkeypatch.undo()
+    assert worktrees.orphans(repo) == [(trees.directory, "cm-x")]
+    assert list((worktrees.worktrees_root(repo) / "cm-x").iterdir()) == [trees.directory]
+    worktrees.remove_tree(trees.directory)
+
+
+def _refuse_to_remove(root, what="the sandbox"):
+    raise worktrees.GitGuardError(f"{what} at {root} could not be removed; delete it by hand")
+
+
+def test_the_orphan_sentence_says_what_to_do_when_removal_is_refused():
+    sentence = worktrees.ORPHAN_SENTENCE.format(path="/r/run", scope="cm-x")
+
+    assert "git worktree remove --force" in sentence and "git worktree prune" in sentence
+    assert "chmod -R u+rwx" in sentence
+
+
 def test_a_clone_that_cannot_be_removed_is_a_cleanup_error_and_stays_an_orphan(
         repo, monkeypatch):
     """What is left is reported, never hidden: the run directory keeps its

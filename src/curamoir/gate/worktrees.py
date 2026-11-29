@@ -60,7 +60,7 @@ import shutil
 from pathlib import Path
 
 from curamoir.config import RunnerKind
-from curamoir.git_guard import GitGuardError, git, prepare_sandbox
+from curamoir.git_guard import GitGuardError, git, prepare_sandbox, remove_tree
 from curamoir.termination import TerminationSignals
 
 ROOT_NAME = "r5-worktrees"
@@ -73,8 +73,9 @@ DEFAULT_MAX_PARALLEL = 2
 #: doctor's sentence for an orphan, also printed when a run starts.
 ORPHAN_SENTENCE = ("orphan R5 worktree run {path} (scope {scope}): its run is not alive; "
                    "remove each worktree in it with `git worktree remove --force <path>`, "
-                   "then the directory (a gate's clone in it is a plain directory), and "
-                   "run `git worktree prune`")
+                   "then the directory (a gate's clone in it is a plain directory; if "
+                   "removing it is refused, a test run locked something in it: `chmod -R "
+                   "u+rwx` the directory first), and run `git worktree prune`")
 
 
 class WorktreeError(Exception):
@@ -162,7 +163,9 @@ class RunWorktrees:
     def clone(self, base_ref):
         """A ``git_guard.Sandbox`` at ``base_ref`` inside the run directory
         (module docstring, "The gate's clone"). WorktreeError if it cannot
-        be made; nothing is left then."""
+        be made; prepare_sandbox removes what it made then, and what it
+        could not remove (it only warns) is removed or reported on leaving
+        the run (_leftovers)."""
         try:
             sandbox = prepare_sandbox(self.repo, base_ref, parent=str(self.directory))
         except GitGuardError as error:
@@ -188,6 +191,11 @@ class RunWorktrees:
                     sandbox.cleanup()
                 except GitGuardError as error:
                     problems.append(str(error))
+            for leftover in self._leftovers():
+                try:
+                    remove_tree(leftover, what="a directory left in the run directory")
+                except GitGuardError as error:
+                    problems.append(str(error))
             if problems:
                 # Only when one of this run's own removals failed: a plain
                 # prune would also drop the user's worktrees whose
@@ -210,6 +218,22 @@ class RunWorktrees:
         if problems and exc[0] is None:
             raise CleanupError("worktrees could not be removed: " + "; ".join(problems))
         return False
+
+    def _leftovers(self) -> list:
+        """Every directory still in the run directory that is neither one
+        of this run's worktrees nor one of its clones (each already tried):
+        a clone whose making failed and whose removal failed too (clone),
+        say. WHY they are looked for: the clean branch
+        of __exit__ renames the run directory to a dot name and removes it
+        ignoring errors, so anything it could not take would be left where
+        neither ``orphans`` nor doctor looks."""
+        tried = {*self.created, *(str(sandbox.path.parent) for sandbox in self.clones)}
+        try:
+            return sorted(str(entry) for entry in self.directory.iterdir()
+                          if entry.is_dir() and not entry.is_symlink()
+                          and str(entry) not in tried)
+        except OSError:
+            return []
 
     def _close_lock(self):
         if self._lock is not None:

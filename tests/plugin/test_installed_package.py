@@ -70,7 +70,9 @@ def _skip_unless_cached(step, base):
     scratch venv; return otherwise, so that any later failure fails."""
     probe = base / "probe"
     made = step("venv", "--offline", "--quiet", str(probe))
-    assert made.returncode == 0, made.stderr
+    if made.returncode != 0:
+        _unavailable("uv cannot make a venv here (a cache it cannot write to, say), so "
+                     f"nothing can be built or installed: {made.stderr[-2000:]}")
     probed = step("pip", "install", "--offline", "--quiet", "--python",
                   str(probe / "bin" / "python"), *KNOWN_GOOD)
     if probed.returncode != 0:
@@ -93,6 +95,24 @@ def test_a_missing_tool_skips_unless_packaging_is_required(monkeypatch, ci):
     monkeypatch.setenv(REQUIRE, "1")
     with pytest.raises(pytest.fail.Exception, match=f"uv is not installed.*{REQUIRE}"):
         _unavailable("uv is not installed")
+
+
+@pytest.mark.parametrize("failing", ["venv", "pip"])
+def test_a_uv_that_cannot_make_the_probe_goes_the_same_way(tmp_path, monkeypatch, failing):
+    """uv present but unable to make the probe venv (a cache it cannot
+    initialise) or to install KNOWN_GOOD into it: a skip with uv's own
+    words, and a failure only where REQUIRE is set."""
+    def step(*argv):
+        code = 2 if argv[0] == failing else 0
+        return subprocess.CompletedProcess(argv, code, "", "error: uv said why")
+
+    monkeypatch.delenv(REQUIRE, raising=False)
+    with pytest.raises(pytest.skip.Exception, match="uv said why"):
+        _skip_unless_cached(step, tmp_path)
+
+    monkeypatch.setenv(REQUIRE, "1")
+    with pytest.raises(pytest.fail.Exception, match=f"uv said why.*{REQUIRE}"):
+        _skip_unless_cached(step, tmp_path)
 
 
 def _clean_environment():
