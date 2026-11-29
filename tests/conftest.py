@@ -160,8 +160,8 @@ def installed_python(tmp_path_factory):
     """An interpreter that imports THIS checkout's curamoir under `-I`, as
     the interpreter of an installed wheel imports its own: a venv made
     here whose site-packages names this checkout's `src` (and, after it,
-    the running interpreter's own site-packages directories, purelib and
-    platlib, for PyYAML).
+    the directory the running interpreter imports PyYAML from, wherever
+    its distribution puts that).
 
     WHY not sys.executable: under `-I` it reaches curamoir only if the
     environment the tests were started from has it installed, and then
@@ -169,8 +169,9 @@ def installed_python(tmp_path_factory):
     clone or a worktree, and unreadable when it runs in the OS sandbox
     (cm-afyh)."""
     import subprocess
-    import sysconfig
     import venv
+
+    import yaml
 
     source = Path(__file__).resolve().parents[1] / "src"
     home = tmp_path_factory.mktemp("installed-python") / "venv"
@@ -184,9 +185,8 @@ def installed_python(tmp_path_factory):
         return ran.stdout.strip()
 
     site = Path(asked("import sysconfig; print(sysconfig.get_path('purelib'))"))
-    others = dict.fromkeys(sysconfig.get_path(name) for name in ("purelib", "platlib"))
-    (site / "checkout.pth").write_text("".join(f"{line}\n" for line in (source, *others)),
-                                       encoding="utf-8")
+    pyyaml = Path(yaml.__file__).resolve().parents[1]
+    (site / "checkout.pth").write_text(f"{source}\n{pyyaml}\n", encoding="utf-8")
     found = Path(asked("import yaml, curamoir.hooks.pretooluse as m; print(m.__file__)"))
     assert found == source / "curamoir" / "hooks" / "pretooluse.py", found
     return python
