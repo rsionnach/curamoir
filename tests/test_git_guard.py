@@ -667,24 +667,26 @@ def test_cleanup_loosens_the_parent_of_a_directory_it_could_not_look_at(tmp_path
             sandbox.cleanup()
 
 
-@pytest.mark.parametrize("error", [
-    FileNotFoundError(2, "No such file or directory"),
-    OSError("Cannot call rmtree on a symbolic link"),
-    (PermissionError, PermissionError(13, "Permission denied"), None),
+@pytest.mark.parametrize("function, error", [
+    (os.open, FileNotFoundError(2, "No such file or directory")),
+    (os.path.islink, OSError("Cannot call rmtree on a symbolic link")),
+    (os.open, (PermissionError, PermissionError(13, "Permission denied"), None)),
 ], ids=["gone", "a-symlink", "exc-info-before-3.12"])
-def test_only_a_refused_open_or_listing_is_removed_by_the_handler(tmp_path, monkeypatch, error):
+def test_only_a_refused_open_or_listing_is_removed_by_the_handler(tmp_path, monkeypatch,
+                                                                  function, error):
     """rmtree's handler removes a directory itself only when the open or
     listing was refused for want of permission. Any other failure there,
     and the exc_info tuple the handler is given before 3.12, is left for
     remove_tree's last check: the directory stays and the nested removal
-    is not started."""
+    is not started. Each pair is what 3.12's rmtree reports: os.open for a
+    directory that has gone, os.path.islink for one now a symlink."""
     root = tmp_path / "root"
     directory = root / "d"
     directory.mkdir(parents=True)
     calls = []
     monkeypatch.setattr(git_guard, "_remove_unlisted", lambda *args: calls.append(args))
 
-    git_guard._retry_removal(str(root), set(), os.open, str(directory), error)
+    git_guard._retry_removal(str(root), set(), function, str(directory), error)
 
     assert calls == []
     assert directory.is_dir()
