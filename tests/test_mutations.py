@@ -721,6 +721,37 @@ def test_a_clone_neither_made_nor_removed_is_reported_not_hidden(repo, monkeypat
     worktrees.remove_tree(trees.directory)
 
 
+def test_a_symlink_in_the_run_directory_is_not_taken_for_a_leftover(repo, tmp_path):
+    """Leaving the run looks for directories it did not make; a symlink to
+    one is not one of them (remove_tree refuses a symlink, so it would turn
+    a clean run into a CleanupError), and what it names is never touched."""
+    head = _git(repo, "rev-parse", "HEAD")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept").write_text("kept\n", encoding="utf-8")
+    with worktrees.RunWorktrees(repo, "cm-x", base=head, head=head) as trees:
+        (trees.directory / "link").symlink_to(outside, target_is_directory=True)
+    assert not trees.directory.exists()
+    assert (outside / "kept").read_text(encoding="utf-8") == "kept\n"
+
+
+def test_a_run_directory_that_cannot_be_listed_still_ends_the_run(repo, monkeypatch):
+    """If the run directory cannot be listed when the run leaves, the run
+    still removes what it made and lets its lock go; the listing's OSError
+    does not escape __exit__."""
+    head = _git(repo, "rev-parse", "HEAD")
+    with worktrees.RunWorktrees(repo, "cm-x", base=head, head=head) as trees:
+        sandbox = trees.clone(head)
+
+        def unlistable(self):
+            raise OSError("listing refused")
+
+        monkeypatch.setattr(type(trees.directory), "iterdir", unlistable)
+    monkeypatch.undo()
+    assert not sandbox.path.exists() and not trees.directory.exists()
+    assert worktrees.orphans(repo) == []
+
+
 def _refuse_to_remove(root, what="the sandbox"):
     raise worktrees.GitGuardError(f"{what} at {root} could not be removed; delete it by hand")
 

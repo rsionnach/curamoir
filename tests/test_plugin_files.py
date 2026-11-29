@@ -15,6 +15,7 @@ checkout can never take that branch by itself.
 import json
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -166,6 +167,20 @@ def test_only_exit_0_with_a_pretooluse_deny_is_a_deny_claude_code_acts_on(
     code and the event name, so it cannot drift back to reading
     `permissionDecision` alone with every test that uses it still green."""
     assert is_a_deny_claude_code_acts_on(returncode, stdout) is acted_on
+
+
+def test_the_installed_interpreter_imports_this_checkout_under_dash_i(installed_python):
+    """cm-afyh: the installed-layout tests run conftest's installed_python,
+    not sys.executable, whose `-I` import is whatever curamoir the starting
+    environment has installed (another tree's in a clone or a worktree,
+    unreadable in the OS sandbox). It imports this checkout's."""
+    ran = subprocess.run([installed_python, "-I", "-c",
+                          "import curamoir.hooks.pretooluse as m; print(m.__file__)"],
+                         capture_output=True, text=True, timeout=60)
+
+    assert installed_python != sys.executable
+    assert ran.returncode == 0, ran.stderr
+    assert Path(ran.stdout.strip()) == REPO_ROOT / "src" / "curamoir" / "hooks" / "pretooluse.py"
 
 
 def test_installed_the_hook_runs_the_module_with_the_running_interpreter(installed_python):

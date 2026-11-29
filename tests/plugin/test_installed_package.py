@@ -93,8 +93,7 @@ def test_a_missing_tool_skips_unless_packaging_is_required(monkeypatch, ci):
         _unavailable("uv is not installed")
 
     monkeypatch.setenv(REQUIRE, "1")
-    with pytest.raises(pytest.fail.Exception, match=f"uv is not installed.*{REQUIRE}"):
-        _unavailable("uv is not installed")
+    _fails_naming_require(lambda: _unavailable("uv is not installed"), "uv is not installed")
 
 
 @pytest.mark.parametrize("failing", ["venv", "pip"])
@@ -111,8 +110,31 @@ def test_a_uv_that_cannot_make_the_probe_goes_the_same_way(tmp_path, monkeypatch
         _skip_unless_cached(step, tmp_path)
 
     monkeypatch.setenv(REQUIRE, "1")
-    with pytest.raises(pytest.fail.Exception, match=f"uv said why.*{REQUIRE}"):
-        _skip_unless_cached(step, tmp_path)
+    _fails_naming_require(lambda: _skip_unless_cached(step, tmp_path), "uv said why")
+
+
+@pytest.mark.parametrize("required", [False, True], ids=["not-required", "required"])
+def test_the_fixture_reports_a_missing_uv_through_unavailable(monkeypatch, required):
+    """The fixture's own lookup (_uv), not only _unavailable: no uv on PATH
+    skips, or fails naming REQUIRE where it is set."""
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.delenv(REQUIRE, raising=False)
+    if not required:
+        with pytest.raises(pytest.skip.Exception, match="uv is not installed"):
+            _uv()
+        return
+    monkeypatch.setenv(REQUIRE, "1")
+    _fails_naming_require(_uv, "uv is not installed")
+
+
+def _fails_naming_require(call, reason):
+    """`call` fails (not skips) with `reason` and the variable's name. WHY
+    both outcomes are caught: pytest.raises(pytest.fail.Exception) lets a
+    skip through, which would turn this check into a skipped test."""
+    with pytest.raises((pytest.fail.Exception, pytest.skip.Exception)) as outcome:
+        call()
+    assert outcome.type is pytest.fail.Exception, outcome.value
+    assert reason in str(outcome.value) and REQUIRE in str(outcome.value)
 
 
 def _clean_environment():
@@ -124,13 +146,19 @@ def _clean_environment():
     return environment
 
 
+def _uv():
+    """uv's path, or _unavailable."""
+    uv = shutil.which("uv")
+    if uv is None:
+        _unavailable("uv is not installed, so the wheel cannot be built and installed")
+    return uv
+
+
 @pytest.fixture(scope="module")
 def installed_venv(tmp_path_factory):
     """(bin directory, working directory) of a fresh venv with the wheel
     built from this checkout installed in it."""
-    uv = shutil.which("uv")
-    if uv is None:
-        _unavailable("uv is not installed, so the wheel cannot be built and installed")
+    uv = _uv()
     base = tmp_path_factory.mktemp("installed")
     environment = _clean_environment()
 
