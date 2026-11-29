@@ -622,7 +622,7 @@ def test_a_path_with_no_qualifying_python_never_starts_a_fix_agent_with_bash(
 
 
 def test_the_installed_hook_command_is_checked_through_the_fix_steps_spawn(
-        repo, tmp_path, monkeypatch):
+        repo, tmp_path, monkeypatch, installed_python):
     """The installed form (`python -I -m curamoir.hooks.pretooluse`) through
     the real run_fix_step, not only at the command level: it passes the
     check, the agent starts, and that command denies in the clone. (The
@@ -630,7 +630,7 @@ def test_the_installed_hook_command_is_checked_through_the_fix_steps_spawn(
     builds a real wheel.)"""
     committed(repo)
     monkeypatch.setenv(VARIABLE, "sweep")
-    settings_from(monkeypatch, installed=True, python=sys.executable)
+    settings_from(monkeypatch, installed=True, python=installed_python)
     log = tmp_path / "hooks.json"
     script = stand_in_claude(tmp_path, SETTINGS_LOADING_CLAUDE.format(log=str(log)))
 
@@ -639,13 +639,13 @@ def test_the_installed_hook_command_is_checked_through_the_fix_steps_spawn(
     assert run.exit_code == 0 and before_calls == 1
     settings = json.loads(run.argv[run.argv.index("--settings") + 1])
     assert shlex.split(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]) == [
-        sys.executable, "-I", "-m", "curamoir.hooks.pretooluse"]
+        installed_python, "-I", "-m", "curamoir.hooks.pretooluse"]
     (answer,) = json.loads(log.read_text(encoding="utf-8"))["answers"]
     assert is_a_deny_claude_code_acts_on(answer["returncode"], answer["stdout"]), answer["stdout"]
 
 
 def test_an_installed_hook_that_imports_but_says_nothing_never_starts_the_agent(
-        repo, tmp_path, monkeypatch):
+        repo, tmp_path, monkeypatch, installed_python):
     """The installed form's import probe passes for an interpreter that can
     import the module and still does not answer as the hook (here a stand-in
     that runs this interpreter for `-c` and exits 0 in silence for `-m`):
@@ -655,7 +655,7 @@ def test_an_installed_hook_that_imports_but_says_nothing_never_starts_the_agent(
     python = tmp_path / "python"
     python.write_text(
         "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -m ] && exit 0; done\n"
-        f"exec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
+        f"exec {shlex.quote(installed_python)} \"$@\"\n", encoding="utf-8")
     python.chmod(0o755)
     settings_from(monkeypatch, installed=True, python=str(python))
     script, marker = started_marker(tmp_path)

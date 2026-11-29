@@ -157,6 +157,41 @@ def sandboxed(tmp_path):
 
 #: Where grant_tmp makes its directories on Linux: inside the checkout,
 #: ignored by git (.gitignore), and emptied after each test.
+@pytest.fixture(scope="session")
+def installed_python(tmp_path_factory):
+    """An interpreter that imports THIS checkout's curamoir under `-I`, as
+    the interpreter of an installed wheel imports its own: a venv made
+    here whose site-packages names this checkout's `src` (and, after it,
+    the running interpreter's site-packages, for PyYAML).
+
+    WHY not sys.executable: under `-I` it reaches curamoir only if the
+    environment the tests were started from has it installed, and then
+    the one installed, which is another tree's when the suite runs in a
+    clone or a worktree, and unreadable when it runs in the OS sandbox
+    (cm-afyh)."""
+    import subprocess
+    import sysconfig
+    import venv
+
+    source = Path(__file__).resolve().parents[1] / "src"
+    home = tmp_path_factory.mktemp("installed-python") / "venv"
+    venv.EnvBuilder(symlinks=True).create(home)
+    python = str(home / "bin" / "python")
+
+    def asked(code):
+        ran = subprocess.run([python, "-I", "-c", code], capture_output=True, text=True,
+                             timeout=60)
+        assert ran.returncode == 0, ran.stderr
+        return ran.stdout.strip()
+
+    site = Path(asked("import sysconfig; print(sysconfig.get_path('purelib'))"))
+    (site / "checkout.pth").write_text(f"{source}\n{sysconfig.get_path('purelib')}\n",
+                                       encoding="utf-8")
+    found = Path(asked("import curamoir.hooks.pretooluse as m; print(m.__file__)"))
+    assert found == source / "curamoir" / "hooks" / "pretooluse.py", found
+    return python
+
+
 GRANT_TMP_ROOT = Path(__file__).resolve().parents[1] / ".pytest-grant-tmp"
 
 

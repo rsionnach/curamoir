@@ -23,8 +23,15 @@ evidence either way. WHY a probe and not uv's error text: offline, uv
 hints "the network was disabled" for ANY resolution failure, a misspelt
 dependency included. Once the probe has installed them, any build or
 install failure (a force-include of a path that is gone, a dependency that
-cannot be resolved) is a broken package and fails; and with `CI` set
-nothing skips, since there the tools are meant to be present.
+cannot be resolved) is a broken package and fails.
+
+With CURAMOIR_REQUIRE_PACKAGING set nothing skips: a missing uv or a cache
+lacking KNOWN_GOOD fails (_unavailable). cúramóir's own CI sets it
+(cm-iokd), which is what makes the skip elsewhere acceptable: these tests
+are enforced there. WHY not `CI`: the local OS sandbox sets CI for every
+test run it wraps, and inside it uv and its cache (under the user's home)
+cannot be reached by design, so `CI` does not say the tools are meant to
+be present (cm-afyh).
 """
 
 import json
@@ -46,19 +53,46 @@ ROOT = Path(__file__).resolve().parents[2]
 KNOWN_GOOD = ("hatchling", "pyyaml>=6")
 
 
+#: Set (to anything non-empty) where these tests must run: module docstring.
+REQUIRE = "CURAMOIR_REQUIRE_PACKAGING"
+
+
+def _unavailable(reason):
+    """The wheel cannot be built or installed here for `reason`: a failure
+    where REQUIRE is set, a skip with the reason anywhere else."""
+    if os.environ.get(REQUIRE):
+        pytest.fail(f"{reason} (and {REQUIRE} is set, so this may not skip)")
+    pytest.skip(reason)
+
+
 def _skip_unless_cached(step, base):
-    """Skip outside CI when the offline cache cannot install KNOWN_GOOD into
-    a scratch venv; return otherwise, so that any later failure fails."""
+    """_unavailable when the offline cache cannot install KNOWN_GOOD into a
+    scratch venv; return otherwise, so that any later failure fails."""
     probe = base / "probe"
     made = step("venv", "--offline", "--quiet", str(probe))
     assert made.returncode == 0, made.stderr
     probed = step("pip", "install", "--offline", "--quiet", "--python",
                   str(probe / "bin" / "python"), *KNOWN_GOOD)
     if probed.returncode != 0:
-        if os.environ.get("CI"):
-            pytest.fail(f"the uv cache lacks {KNOWN_GOOD} in CI: {probed.stderr[-2000:]}")
-        pytest.skip(f"the uv cache lacks {KNOWN_GOOD}, so nothing can be built or "
-                    f"installed offline: {probed.stderr[-500:]}")
+        _unavailable(f"the uv cache lacks {KNOWN_GOOD}, so nothing can be built or "
+                     f"installed offline: {probed.stderr[-2000:]}")
+
+
+@pytest.mark.parametrize("ci", ["true", None], ids=["CI-set", "CI-unset"])
+def test_a_missing_tool_skips_unless_packaging_is_required(monkeypatch, ci):
+    """Whatever `CI` says (the OS sandbox sets it for every run it wraps),
+    a missing tool skips with its reason; only REQUIRE turns that into a
+    failure, which names the variable."""
+    monkeypatch.delenv("CI", raising=False)
+    if ci:
+        monkeypatch.setenv("CI", ci)
+    monkeypatch.delenv(REQUIRE, raising=False)
+    with pytest.raises(pytest.skip.Exception, match="uv is not installed"):
+        _unavailable("uv is not installed")
+
+    monkeypatch.setenv(REQUIRE, "1")
+    with pytest.raises(pytest.fail.Exception, match=f"uv is not installed.*{REQUIRE}"):
+        _unavailable("uv is not installed")
 
 
 def _clean_environment():
@@ -76,9 +110,7 @@ def installed_venv(tmp_path_factory):
     built from this checkout installed in it."""
     uv = shutil.which("uv")
     if uv is None:
-        if os.environ.get("CI"):
-            pytest.fail("uv is not installed in CI, so the wheel cannot be built")
-        pytest.skip("uv is not installed, so the wheel cannot be built and installed")
+        _unavailable("uv is not installed, so the wheel cannot be built and installed")
     base = tmp_path_factory.mktemp("installed")
     environment = _clean_environment()
 
