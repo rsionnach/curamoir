@@ -486,7 +486,7 @@ def remove_tree(root, what="the sandbox"):
     for directory, subdirs, _ in os.walk(root):
         for name in subdirs:
             _make_removable(root, os.path.join(directory, name))
-    retry = functools.partial(_retry_removal, root)
+    retry = functools.partial(_retry_removal, root, set())
     # 3.12 deprecates onerror (a warning, an error under the tests' -W
     # error) and 3.9, which scripts/curamoir may run this on, lacks onexc.
     if sys.version_info >= (3, 12):  # noqa: UP036
@@ -525,23 +525,37 @@ def _make_removable(root, path):
     platform has no such call (Linux with glibc before 2.32) it is left as
     it is, and remove_tree's last check reports it. Anything else in the
     way is left to that check too."""
+    try:
+        parent, name = _open_parent(root, path)
+    except OSError:
+        return  # what is still in the way, remove_tree's last check reports
+    try:
+        _loosen(parent, name)
+    except OSError:
+        pass  # likewise
+    finally:
+        os.close(parent)
+
+
+def _open_parent(root, path):
+    """A descriptor for the directory holding `path` (inside `root`, or
+    `root` itself) and `path`'s name in it, reached from root's parent
+    without following a symlink below it (_make_removable says why).
+    OSError if a component cannot be opened that way. The caller closes
+    the descriptor."""
     parts = [os.path.basename(root)]
     if path != root:
         parts.extend(os.path.relpath(path, root).split(os.sep))
-    try:
-        parent = os.open(os.path.dirname(root), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError:
-        return
+    parent = os.open(os.path.dirname(root), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         for part in parts[:-1]:
             child = os.open(part, _NO_FOLLOW_DIRECTORY, dir_fd=parent)
             os.close(parent)
             parent = child
-        _loosen(parent, parts[-1])
-    except OSError:
-        pass  # what is still in the way, remove_tree's last check reports
-    finally:
+    except BaseException:
         os.close(parent)
+        raise
+    return parent, parts[-1]
 
 
 def _loosen(parent, name):
@@ -562,14 +576,58 @@ def _loosen(parent, name):
         os.close(handle)
 
 
-def _retry_removal(root, function, path, _error):
-    if function not in (os.rmdir, os.unlink, os.remove):
-        return  # a failed open or listing: retrying it would remove nothing
+def _retry_removal(root, tried, function, path, error):
+    """rmtree's error handler: loosen `path` and its parent, then do again
+    what failed. A failed removal is retried as it was. A directory rmtree
+    could not open or list for want of permission is removed here, once
+    (`tried`), because rmtree does not come back to it: remove_tree's first
+    pass loosens only the directories it saw, and one moved or made after
+    that pass (a process still running in the sandbox) keeps its mode until
+    rmtree meets it. Any other failure is left to remove_tree's last check.
+
+    Before 3.12 the handler is given exc_info, not the exception, so the
+    second case never matches there and such a directory is reported, not
+    removed."""
+    removal = function in (os.rmdir, os.unlink, os.remove)
+    unlisted = (not removal and isinstance(error, PermissionError)
+                and path not in tried)
+    if not (removal or unlisted):
+        return
     if path != root:  # root's parent is the caller's directory, not ours
         _make_removable(root, os.path.dirname(path))
     _make_removable(root, path)
-    with contextlib.suppress(OSError):  # reported by remove_tree's last check
-        function(path)
+    if removal:
+        with contextlib.suppress(OSError):  # reported by remove_tree's last check
+            function(path)
+    else:
+        tried.add(path)
+        _remove_unlisted(root, tried, path)
+
+
+def _remove_unlisted(root, tried, path):
+    """Remove the directory `path` and what is under it, by its name in its
+    parent opened without following a symlink (_open_parent), so a
+    component swapped for a symlink is not removed through. What cannot be
+    removed stays for remove_tree's last check.
+
+    Each unlisted directory under this one is removed by a call nested in
+    this one's, so a chain of them deeper than the interpreter's stack
+    ends in RecursionError; what is left then stays for that check too."""
+    try:
+        parent, name = _open_parent(root, path)
+    except OSError:
+        return
+    above = os.path.dirname(path)
+
+    def retry(function, below, error):
+        _retry_removal(root, tried, function, os.path.join(above, below), error)
+
+    try:
+        shutil.rmtree(name, dir_fd=parent, onexc=retry)
+    except (OSError, NotImplementedError, RecursionError):
+        pass  # no rmtree by descriptor here, the parent gone, or too deep
+    finally:
+        os.close(parent)
 
 
 def _check_clone(path):

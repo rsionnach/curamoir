@@ -427,6 +427,38 @@ def test_cleanup_removes_a_clone_holding_a_directory_the_agent_locked(tmp_path, 
                 path.chmod(0o755)
 
 
+def _open_descriptors():
+    return len(os.listdir("/dev/fd"))
+
+
+def _swap_on_first_look(monkeypatch, victim, target):
+    """From now until monkeypatch.undo(), the first os.lstat or os.open of
+    a path named like `victim` renames it to `<victim>-real` and leaves a
+    symlink to `target` in its place. Returns the list the swap is noted
+    in."""
+    real_lstat, real_open = os.lstat, os.open
+    swapped = []
+
+    def swap_first(path):
+        if not swapped and os.path.basename(os.fsdecode(path)) == victim.name:
+            swapped.append(path)
+            os.rename(str(victim), str(victim) + "-real")
+            os.symlink(str(target), str(victim))
+
+    def lstat(path, *args, **kwargs):
+        result = real_lstat(path, *args, **kwargs)
+        swap_first(path)  # after the look: the race cleanup must not lose
+        return result
+
+    def opener(path, *args, **kwargs):
+        swap_first(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os, "open", opener)
+    return swapped
+
+
 @needs_permissions
 @pytest.mark.parametrize("mode", [0o755, 0o000])
 def test_cleanup_never_follows_a_directory_swapped_for_a_symlink(tmp_path, sandboxes,
@@ -443,26 +475,7 @@ def test_cleanup_never_follows_a_directory_swapped_for_a_symlink(tmp_path, sandb
     victim = sandbox.path / "victim"
     victim.mkdir()
     victim.chmod(mode)
-    real_lstat, real_open = os.lstat, os.open
-    swapped = []
-
-    def swap_first(path):
-        if not swapped and os.path.basename(os.fsdecode(path)) == "victim":
-            swapped.append(path)
-            os.rename(str(victim), str(sandbox.path / "victim-real"))
-            os.symlink(str(outside), str(victim))
-
-    def lstat(path, *args, **kwargs):
-        result = real_lstat(path, *args, **kwargs)
-        swap_first(path)  # after the look: the race cleanup must not lose
-        return result
-
-    def opener(path, *args, **kwargs):
-        swap_first(path)
-        return real_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "lstat", lstat)
-    monkeypatch.setattr(os, "open", opener)
+    swapped = _swap_on_first_look(monkeypatch, victim, outside)
     try:
         try:
             sandbox.cleanup()
@@ -478,6 +491,225 @@ def test_cleanup_never_follows_a_directory_swapped_for_a_symlink(tmp_path, sandb
         if os.path.lexists(real):
             real.chmod(0o755)
             sandbox.cleanup()
+
+
+@needs_permissions
+def test_cleanup_removes_what_is_under_a_directory_it_never_loosened(tmp_path, sandboxes,
+                                                                     monkeypatch):
+    """cm-ti8. A locked directory moved aside at cleanup's first look is
+    never seen by the pass that loosens directories, so the removal meets
+    it at mode 000 with a read-only directory and a file under it. All of
+    it goes, and a file of the same name in the directory the symlink
+    names stays."""
+    repo = git_repo(tmp_path, {"m.py": "x = 1\n"})
+    outside = tmp_path / "outside"
+    (outside / "deeper").mkdir(parents=True)
+    (outside / "deeper" / "f.py").write_text("kept\n", encoding="utf-8")
+    sandbox = prepare_sandbox(repo, "HEAD", parent=sandboxes)
+    victim = sandbox.path / "victim"
+    (victim / "deeper").mkdir(parents=True)
+    (victim / "deeper" / "f.py").write_text("x\n", encoding="utf-8")
+    (victim / "deeper").chmod(0o555)
+    victim.chmod(0o000)
+    swapped = _swap_on_first_look(monkeypatch, victim, outside)
+    before = _open_descriptors()
+    try:
+        try:
+            sandbox.cleanup()
+        finally:
+            monkeypatch.undo()
+
+        assert swapped
+        assert list(sandboxes.iterdir()) == []
+        assert (outside / "deeper" / "f.py").read_text(encoding="utf-8") == "kept\n"
+        assert _open_descriptors() == before  # every parent it opened is closed
+    finally:
+        real = sandbox.path / "victim-real"
+        if os.path.lexists(real):
+            real.chmod(0o755)
+            (real / "deeper").chmod(0o755)
+            sandbox.cleanup()
+
+
+@needs_permissions
+def test_cleanup_says_so_when_unlisted_directories_nest_too_deep(tmp_path, sandboxes,
+                                                                 monkeypatch):
+    """Each directory the loosening pass never saw is removed by a call
+    nested in its parent's, so a chain of them deeper than the
+    interpreter's stack cannot all go. Cleanup says the sandbox could not
+    be removed, as for anything else left; it does not raise
+    RecursionError. The pass is made to see nothing, standing in for
+    directories made after it."""
+    repo = git_repo(tmp_path, {"m.py": "x = 1\n"})
+    sandbox = prepare_sandbox(repo, "HEAD", parent=sandboxes)
+    chain = [sandbox.path / "d"]
+    for _ in range(399):
+        chain.append(chain[-1] / "d")
+    chain[-1].mkdir(parents=True)
+    for directory in reversed(chain):
+        directory.chmod(0o000)
+    monkeypatch.setattr(os, "walk", lambda *args, **kwargs: iter(()))
+    try:
+        with pytest.raises(GitGuardError, match="could not be removed"):
+            sandbox.cleanup()
+    finally:
+        monkeypatch.undo()
+        for directory in chain:
+            if os.path.lexists(directory):
+                directory.chmod(0o755)
+        sandbox.cleanup()
+    assert list(sandboxes.iterdir()) == []
+
+
+@needs_permissions
+def test_cleanup_removes_an_unlisted_directory_without_following_a_swapped_parent(
+        tmp_path, sandboxes, monkeypatch):
+    """The directory above an unlisted one is swapped for a symlink after
+    the handler loosened it and before it is removed. The removal reaches
+    it by name from a parent opened without following a symlink, so what
+    has the same name in the directory the symlink names stays, and
+    cleanup says the sandbox could not be removed."""
+    repo = git_repo(tmp_path, {"m.py": "x = 1\n"})
+    outside = tmp_path / "outside"
+    (outside / "victim").mkdir(parents=True)
+    (outside / "victim" / "f.py").write_text("kept\n", encoding="utf-8")
+    sandbox = prepare_sandbox(repo, "HEAD", parent=sandboxes)
+    above = sandbox.path / "above"
+    victim = above / "victim"
+    victim.mkdir(parents=True)
+    (victim / "f.py").write_text("x\n", encoding="utf-8")
+    victim.chmod(0o000)
+    moved = sandbox.path / "above-real"
+    remove_unlisted = git_guard._remove_unlisted
+    swapped = []
+
+    def swap_then_remove(root, tried, path):
+        if not swapped:
+            swapped.append(path)
+            os.rename(str(above), str(moved))
+            os.symlink(str(outside), str(above))
+        return remove_unlisted(root, tried, path)
+
+    # the loosening pass sees nothing: victim is first met by the removal
+    monkeypatch.setattr(os, "walk", lambda *args, **kwargs: iter(()))
+    monkeypatch.setattr(git_guard, "_remove_unlisted", swap_then_remove)
+    before = _open_descriptors()
+    try:
+        with pytest.raises(GitGuardError, match="could not be removed"):
+            sandbox.cleanup()
+
+        assert swapped == [str(victim)]
+        assert _open_descriptors() == before  # the refused reach leaves none open
+        assert (outside / "victim" / "f.py").read_text(encoding="utf-8") == "kept\n"
+    finally:
+        monkeypatch.undo()
+        if os.path.lexists(moved / "victim"):
+            (moved / "victim").chmod(0o755)
+        sandbox.cleanup()
+    assert list(sandboxes.iterdir()) == []
+
+
+@needs_permissions
+def test_cleanup_tries_a_directory_it_cannot_loosen_once(tmp_path, sandboxes, monkeypatch):
+    """A directory that stays unopenable (no fchmodat without follow, or
+    another user's) is handed to the nested removal once, not again each
+    time that removal fails to open it."""
+    repo = git_repo(tmp_path, {"m.py": "x = 1\n"})
+    sandbox = prepare_sandbox(repo, "HEAD", parent=sandboxes)
+    locked = sandbox.path / "locked"
+    locked.mkdir()
+    locked.chmod(0o000)
+    remove_unlisted = git_guard._remove_unlisted
+    calls = []
+
+    def counted(root, tried, path):
+        calls.append(path)
+        return remove_unlisted(root, tried, path)
+
+    monkeypatch.setattr(git_guard, "_loosen", lambda parent, name: None)
+    monkeypatch.setattr(git_guard, "_remove_unlisted", counted)
+    try:
+        with pytest.raises(GitGuardError, match="could not be removed"):
+            sandbox.cleanup()
+
+        assert calls == [str(locked)]
+    finally:
+        monkeypatch.undo()
+        locked.chmod(0o755)
+        sandbox.cleanup()
+    assert list(sandboxes.iterdir()) == []
+
+
+@needs_permissions
+def test_cleanup_loosens_the_parent_of_a_directory_it_could_not_look_at(tmp_path, sandboxes,
+                                                                        monkeypatch):
+    """A directory that can be listed but not searched (mode 400), not
+    seen by the loosening pass: the removal lists it and then cannot look
+    at what it holds. The handler loosens it, as the parent of what
+    failed, and the whole sandbox goes."""
+    repo = git_repo(tmp_path, {"m.py": "x = 1\n"})
+    sandbox = prepare_sandbox(repo, "HEAD", parent=sandboxes)
+    listed = sandbox.path / "listed"
+    (listed / "child").mkdir(parents=True)
+    (listed / "child" / "f.py").write_text("x\n", encoding="utf-8")
+    listed.chmod(0o400)
+    monkeypatch.setattr(os, "walk", lambda *args, **kwargs: iter(()))
+    try:
+        try:
+            sandbox.cleanup()
+        finally:
+            monkeypatch.undo()
+
+        assert list(sandboxes.iterdir()) == []
+    finally:
+        if os.path.lexists(listed):
+            listed.chmod(0o755)
+            sandbox.cleanup()
+
+
+@pytest.mark.parametrize("function, error", [
+    (os.open, FileNotFoundError(2, "No such file or directory")),
+    (os.path.islink, OSError("Cannot call rmtree on a symbolic link")),
+    (os.open, (PermissionError, PermissionError(13, "Permission denied"), None)),
+], ids=["gone", "a-symlink", "exc-info-before-3.12"])
+def test_only_a_refused_open_or_listing_is_removed_by_the_handler(tmp_path, monkeypatch,
+                                                                  function, error):
+    """rmtree's handler removes a directory itself only when the open or
+    listing was refused for want of permission. Any other failure there,
+    and the exc_info tuple the handler is given before 3.12, is left for
+    remove_tree's last check: the directory stays and the nested removal
+    is not started. Each pair is what 3.12's rmtree reports: os.open for a
+    directory that has gone, os.path.islink for one now a symlink."""
+    root = tmp_path / "root"
+    directory = root / "d"
+    directory.mkdir(parents=True)
+    calls = []
+    monkeypatch.setattr(git_guard, "_remove_unlisted", lambda *args: calls.append(args))
+
+    git_guard._retry_removal(str(root), set(), function, str(directory), error)
+
+    assert calls == []
+    assert directory.is_dir()
+
+
+@needs_permissions
+def test_make_removable_skips_a_path_it_cannot_reach_without_following(tmp_path):
+    """A component above the directory to loosen that is gone, or is now
+    a symlink, is skipped without an error (remove_tree's last check
+    reports what is left), and what the symlink names keeps its mode."""
+    root = tmp_path / "root"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    (outside / "child").mkdir(parents=True)
+    (outside / "child").chmod(0o500)
+    (root / "link").symlink_to(outside)
+    try:
+        assert git_guard._make_removable(str(root), str(root / "gone" / "child")) is None
+        assert git_guard._make_removable(str(root), str(root / "link" / "child")) is None
+
+        assert stat.S_IMODE((outside / "child").stat().st_mode) == 0o500
+    finally:
+        (outside / "child").chmod(0o755)
 
 
 @needs_permissions
