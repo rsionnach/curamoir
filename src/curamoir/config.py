@@ -151,7 +151,9 @@ DEFAULTS = {
         # cm-8ap.29 (spec R5-R1): round 0's steps run in order before the
         # suite, as {name: command}; "" for the suite means the sweep's
         # detection on the clone.
-        "round0": {"steps": {}, "suite": "", "timeout_seconds": 1800},
+        # accepted_skips: skip messages round 0 records as MINOR, not
+        # CRITICAL, matched exactly (R5-R33 as amended 2026-11-30).
+        "round0": {"steps": {}, "suite": "", "timeout_seconds": 1800, "accepted_skips": []},
         "test_paths": ["tests"],
         "test_excludes": [],
         # R5-R55: a tier per lens, review mode only in this slice.
@@ -255,7 +257,8 @@ SCHEMA = {
     },
     "gate": {
         "worktrees": {"max_parallel": MAX_PARALLEL_WORKTREES},
-        "round0": {"steps": MAPPING, "suite": STRING, "timeout_seconds": TIMEOUT_SECONDS},
+        "round0": {"steps": MAPPING, "suite": STRING, "timeout_seconds": TIMEOUT_SECONDS,
+                   "accepted_skips": STRING_LIST},
         "test_paths": STRING_LIST,
         "test_excludes": STRING_LIST,
         # `none` is not a tier here: the round-1 lenses always run (cm-8ap.29).

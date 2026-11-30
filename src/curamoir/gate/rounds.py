@@ -22,6 +22,15 @@ A hit is a blocking finding under the provenance lens, recorded in the round
 with ``model`` None; a check that cannot run blocks as well, so round 0
 never passes having looked at less than it says.
 
+**An accepted skip** (R5-R33 as amended 2026-11-30, cm-8ap.29). The caller
+may name skip reasons it has accepted (``gate.round0.accepted_skips``): a
+changed test, or a changed module skipped as a whole, whose JUnit skip
+message equals one of them exactly is recorded as a MINOR provenance
+finding saying so, never dropped; any other skip stays CRITICAL. Exact text
+only, no prefix, pattern or glob, so an acceptance cannot grow to cover a
+skip nobody read. The round passes when no step failed, every check ran and
+no finding is CRITICAL or IMPORTANT.
+
 **What the caller supplies** (Rob, 2026-11-18). The steps and the function
 that runs them. Round 0 has no default run function and reads no
 configuration: where a step runs and under what isolation (R5-R44's OS
@@ -132,7 +141,8 @@ class Round0:
 def run_round0(repo, *, base: str, head: str, steps: Sequence[Step], run: RunFunction,
                test_paths: Sequence[str], test_excludes: Sequence[str] = (),
                ast_grep: str | None,
-               ast_grep_timeout: float = DEFAULT_TIMEOUT, n: int = 1) -> Round0:
+               ast_grep_timeout: float = DEFAULT_TIMEOUT, n: int = 1,
+               accepted_skips: Sequence[str] = ()) -> Round0:
     """Run round 0 on ``base..head`` in ``repo``, a checkout of ``head``
     with no tracked change.
 
@@ -149,11 +159,18 @@ def run_round0(repo, *, base: str, head: str, steps: Sequence[Step], run: RunFun
     ``norecursedirs`` keeps out).
     ``ast_grep`` is the ast-grep binary the guard rules need (None: they
     cannot run, which fails the round). ``n`` is the round's number in the
-    record."""
+    record. ``accepted_skips`` are skip messages the caller has accepted
+    (module docstring, "An accepted skip"): a changed test skipped for one of
+    them exactly is a MINOR finding, not a CRITICAL one. The round passes
+    when every step exited 0, every check ran and no finding is CRITICAL or
+    IMPORTANT."""
     repo = Path(repo).resolve()
     _check_steps(steps)
     scope = _check_test_paths(test_paths, "test_paths")
     excluded = _check_test_excludes(test_excludes, scope)
+    if isinstance(accepted_skips, str) or not all(
+            isinstance(reason, str) and reason for reason in accepted_skips):
+        raise Round0Error("accepted_skips is a sequence of non-empty skip messages")
     _check_checkout(repo, base, head)
     started = _now()
 
@@ -179,7 +196,7 @@ def run_round0(repo, *, base: str, head: str, steps: Sequence[Step], run: RunFun
     if moved:
         findings.append(_run_finding(where, 1, 1, "a step changed the checkout round 0 ran "
                                      "on, so its results are not head's", moved))
-    findings += _run_findings(changed, read, every_test_file, junit)
+    findings += _run_findings(changed, read, every_test_file, junit, frozenset(accepted_skips))
     for finding in findings:
         finding["fingerprint"] = fingerprint(LENS, finding["path"], finding["claim"])
         finding["status"] = "open"
@@ -190,7 +207,8 @@ def run_round0(repo, *, base: str, head: str, steps: Sequence[Step], run: RunFun
                           "findings": findings}},
         "preflight": {"steps": step_records},
     }
-    return Round0(round=round_, passed=not failed and not findings and available,
+    blocking = [f for f in findings if f["severity"] in ("CRITICAL", "IMPORTANT")]
+    return Round0(round=round_, passed=not failed and not blocking and available,
                   findings=tuple(findings), failed_steps=tuple(failed))
 
 
@@ -561,7 +579,8 @@ def _attribute(cases: list, test_files: list):
     return owned, tied
 
 
-def _run_findings(changed: list, read: dict, test_files: list, junit) -> list:
+def _run_findings(changed: list, read: dict, test_files: list, junit,
+                  accepted: frozenset = frozenset()) -> list:
     """A finding for each changed test module that collected nothing or
     whose results cannot be attributed to it alone, each changed test that
     was skipped or not run, and a suite whose results cannot be read.
@@ -603,7 +622,9 @@ def _run_findings(changed: list, read: dict, test_files: list, junit) -> list:
         whole = [c for c in in_module if c["name"] == module and not c["classname"]]
         if not [c for c in in_module if c not in whole]:
             skipped = [c for c in whole if c["kind"] == "skipped"]
-            if skipped:
+            if skipped and all(c["reason"] in accepted for c in skipped):
+                findings.append(_accepted_skip(path, 1, 1, path, skipped[0]["reason"]))
+            elif skipped:
                 findings.append(_run_finding(
                     path, 1, 1, f"{path} was skipped as a whole in the full suite's run, so "
                     "none of its tests ran", skipped[0]["message"] or "collection skipped"))
@@ -630,12 +651,22 @@ def _run_findings(changed: list, read: dict, test_files: list, junit) -> list:
                 continue
             skipped = [c for c in runs if c["kind"] == "skipped"
                        or (xfails_first and c["kind"] == "xfailed")]
-            if skipped:
+            if skipped and all(c["kind"] == "skipped" and c["reason"] in accepted
+                               for c in skipped):
+                findings.append(_accepted_skip(path, first, last, node, skipped[0]["reason"]))
+            elif skipped:
                 findings.append(_run_finding(
                     path, first, last, f"{node} was skipped in the full suite's run, so the "
                     "change to it was not tested",
                     "; ".join(f"{c['name']}: {c['message']}" for c in skipped[:5])))
     return findings
+
+
+def _accepted_skip(path, first, last, node, reason) -> dict:
+    """A changed test skipped for a reason the caller accepted (module
+    docstring, "An accepted skip"): recorded, never dropped, and MINOR."""
+    return {**_run_finding(path, first, last, f"{node} was skipped for an accepted reason: "
+                           f"{reason}", reason), "severity": "MINOR"}
 
 
 def _run_finding(path, first, last, claim, evidence) -> dict:
@@ -647,7 +678,10 @@ def _run_finding(path, first, last, claim, evidence) -> dict:
 
 def _junit_cases(junit):
     """Every ``testcase`` in ``junit`` as {file, classname, name, kind,
-    message}, ``kind`` one of passed, failed, error, skipped, xfailed (an
+    message, reason}, ``reason`` the reason a skip gave (_skip_reason; what
+    an accepted skip is matched against, while ``message`` adds the skip's
+    text),
+    ``kind`` one of passed, failed, error, skipped, xfailed (an
     expected failure that ran; one marked ``run=False``, reported
     ``[NOTRUN]``, never ran and is ``skipped``); or a string saying why
     there are none to read."""
@@ -665,7 +699,7 @@ def _junit_cases(junit):
         return f"the JUnit XML does not parse: {error}"
     cases = []
     for case in root.iter("testcase"):
-        kind, message = "passed", ""
+        kind, message, reason = "passed", "", ""
         for child in case:
             # An xfail ran and failed as expected, so it counts as run;
             # one with run=False (message "[NOTRUN] ...") never ran.
@@ -673,6 +707,7 @@ def _junit_cases(junit):
                     and not child.get("message", "").startswith("[NOTRUN]"):
                 kind, message = "xfailed", child.get("message", "")
             elif child.tag == "skipped":
+                reason = _skip_reason(child)
                 kind, message = "skipped", " ".join(
                     part for part in (child.get("message", ""), (child.text or "").strip()[:300])
                     if part)
@@ -680,10 +715,29 @@ def _junit_cases(junit):
                 kind, message = ("failed" if child.tag == "failure" else "error",
                                  child.get("message", ""))
         cases.append({"file": case.get("file", ""), "classname": case.get("classname", ""),
-                      "name": case.get("name", ""), "kind": kind, "message": message})
+                      "name": case.get("name", ""), "kind": kind, "message": message,
+                      "reason": reason})
     if not cases:
         return "the JUnit XML holds no test case at all"
     return cases
+
+
+def _skip_reason(skipped) -> str:
+    """The reason a JUnit ``skipped`` element was skipped for, as the test
+    gave it: its ``message``, except for a module skipped while it was
+    collected, which pytest reports as "collection skipped" with the reason
+    in its text, the repr of (path, line, "Skipped: <reason>")."""
+    message = skipped.get("message", "")
+    if message != "collection skipped":
+        return message
+    try:
+        detail = ast.literal_eval((skipped.text or "").strip())
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
+        return message
+    if isinstance(detail, tuple) and detail and isinstance(detail[-1], str) \
+            and detail[-1].startswith("Skipped: "):
+        return detail[-1][len("Skipped: "):]
+    return message
 
 
 def _now() -> str:

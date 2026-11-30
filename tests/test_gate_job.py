@@ -57,10 +57,11 @@ def _git(repo, *args):
                           text=True).stdout.strip()
 
 
-def gate_config(*, steps=None, suite=PYTEST):
+def gate_config(*, steps=None, suite=PYTEST, accepted=()):
     steps = {"check": f"{sys.executable} -c pass"} if steps is None else steps
     lines = ["", "gate:", "  round0:", "    steps:"]
     lines += [f"      {name}: {json.dumps(command)}" for name, command in steps.items()]
+    lines += [f"    accepted_skips: {json.dumps(list(accepted))}"]
     lines += [f"    suite: {json.dumps(suite)}", "    timeout_seconds: 120",
               "  review:", "    max_turns: 3", "    timeout_seconds: 60", ""]
     return "\n".join(lines)
@@ -90,12 +91,12 @@ def repo(tmp_path):
     return root
 
 
-def configure(root, *, steps=None, suite=PYTEST, per_run=None):
+def configure(root, *, steps=None, suite=PYTEST, per_run=None, accepted=()):
     """Write the gate block (and, with `per_run`, a planted per-run ceiling)
     into the scaffolded config."""
     path = root / ".curamoir" / "curamoir.yaml"
     text = path.read_text(encoding="utf-8").split("\ngate:\n")[0]
-    text += gate_config(steps=steps, suite=suite)
+    text += gate_config(steps=steps, suite=suite, accepted=accepted)
     if per_run is not None:
         assert "per_run_ceiling_usd: 2\n" in text
         text = text.replace("per_run_ceiling_usd: 2\n", f"per_run_ceiling_usd: {per_run}\n")
@@ -295,6 +296,24 @@ def test_a_reviewer_that_reported_no_usage_makes_the_counts_unrecorded(
     (ledger,) = gate_lines(repo)
     assert (ledger["input_tokens"], ledger["output_tokens"]) == ("unrecorded", "unrecorded")
     assert ledger["model"] == "claude-opus-5" and ledger["cost_usd"] == pytest.approx(0.08)
+
+
+@needs_ast_grep
+def test_a_skip_the_config_accepts_is_minor_and_the_gate_goes_on_to_round_1(
+        repo, capsys, reviewers, sandbox):
+    reason = "no network in the sandbox"
+    configure(repo, accepted=(reason,))
+    (repo / "tests" / "test_core.py").write_text(
+        CHANGED_TESTS + f"\n\n@__import__('pytest').mark.skipif(True, reason={reason!r})\n"
+                        "def test_online():\n    assert False\n", encoding="utf-8")
+    _git(repo, "commit", "-q", "-am", "a skipped test")
+
+    code, line, _ = gate(repo, capsys)
+
+    assert code == runner.EXIT_SUCCESS and line["state"] == "REVIEWED"
+    assert line["round0"] == {"passed": True, "failed_steps": [], "findings": 1}
+    (minor,) = record_of(repo)["rounds"][0]["lenses"]["provenance"]["findings"]
+    assert minor["severity"] == "MINOR" and minor["claim"].endswith(f"accepted reason: {reason}")
 
 
 # --- round 0 failing, the budget, refusals ------------------------------------------

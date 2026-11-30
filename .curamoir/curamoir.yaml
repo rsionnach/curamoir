@@ -156,5 +156,12 @@ gate:
       ruff: "ruff check src tests"
     suite: "python3 -m pytest -q"
     timeout_seconds: 1800
+    # Skips round 0 records as MINOR rather than CRITICAL, matched exactly
+    # (R5-R33 as amended 2026-11-30). This is the reason every test in
+    # tests/plugin/test_installed_package.py gives under bwrap, where uv
+    # cannot be reached: the packaging skip Rob accepted under cm-afyh, the
+    # one measured in round 0's JUnit on cm-8ap.29.
+    accepted_skips:
+      - "uv is not installed, so the wheel cannot be built and installed"
   test_paths: [tests]
   test_excludes: []

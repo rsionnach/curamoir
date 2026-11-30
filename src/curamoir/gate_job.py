@@ -213,11 +213,13 @@ def _in_run_directory(repo, run, state, trees, settings, *, bead, base, head, br
             checkout.path, base=base, head=head, steps=steps,
             run=step_runner(repo, hosted=hosted),
             test_paths=gate["test_paths"], test_excludes=gate["test_excludes"],
-            ast_grep=_which_ast_grep(), n=1)
+            ast_grep=_which_ast_grep(), n=1,
+            accepted_skips=gate["round0"]["accepted_skips"])
     except rounds.Round0Error as error:
         _refuse(run, state, Reason.GUARD_ERROR, f"round 0 did not run: {error}")
     state["round0"] = {"passed": result.passed, "failed_steps": list(result.failed_steps),
                        "findings": len(result.findings)}
+    blocking = sum(1 for f in result.findings if f["severity"] in ("CRITICAL", "IMPORTANT"))
     try:
         record.start(repo, bead, repo_name=repo.resolve().name,
                      branch=branch or _current_branch(repo), base=base, head=head)
@@ -230,7 +232,7 @@ def _in_run_directory(repo, run, state, trees, settings, *, bead, base, head, br
         _fail(run, state, f"round 0 ran but could not be recorded: {error}")
     if not result.passed:
         why = (f"failed step(s) {', '.join(result.failed_steps)}" if result.failed_steps
-               else f"{len(result.findings)} finding(s)")
+               else f"{blocking} blocking finding(s)")
         _fail(run, state, f"round 0 failed ({why}); the gate ends PREFLIGHT_FAILED and no "
                           "reviewer was dispatched", kind="PREFLIGHT_FAILED")
     _round1(repo, run, state, trees, settings, bead=bead, base=base, head=head, notice=notice)
