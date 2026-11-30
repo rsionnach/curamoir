@@ -28,14 +28,15 @@ modify.
 
 ## What to Read
 
-1. The diff between the base and HEAD (or the changed files)
+1. The change under review: the diff in your brief, or the changed files at HEAD
 2. Surrounding code in the same files, to assess consistency
 3. The project's style conventions if documented (CLAUDE.md, CONTRIBUTING.md, linter config)
 
 ## Evidence
 
 Clarity is advisory (R5-R12) and its findings never block, so it has nothing to
-prove: findings are usually `cited` (the line itself is the proof). Give the
+prove: findings are usually `cited` (the line itself is the proof). Where you
+cannot run code, `walked` is the strongest level you can reach. Give the
 level honestly.
 
 ## Output Format
@@ -58,8 +59,7 @@ level honestly.
 **Verdict:** [PASS / PASS WITH FIXES / FAIL]
 **Reasoning:** [1-2 sentences explaining the verdict]
 
-This review is advisory: nothing you report blocks the bead or is fixed
-automatically. The verdict word is recorded, not decided on
+This review is advisory: nothing you report blocks the bead. The verdict word is recorded, not decided on
 [opensrm-6kqs.7].
 
 ## Output contract

@@ -8,6 +8,7 @@ builds a wheel and compares them byte for byte.
 """
 
 import dataclasses
+import re
 from pathlib import Path
 
 import pytest
@@ -88,6 +89,25 @@ def test_every_body_has_the_contract_and_the_sections_it_was_promised(name):
         assert tool not in body
 
 
+def test_the_evidence_guidance_does_not_tell_the_reviewer_unconditionally_to_run_code():
+    """Reviewers may have no way to run anything (Rob D2), and the files outlive
+    this slice's toolset: an instruction to run, execute, feed or paste is only
+    allowed in a sentence that is conditional on being able to."""
+    verbs = re.compile(r"\b(run|execute|feed|paste)\b", re.IGNORECASE)
+    conditional = re.compile(r"\bwhere you can\b|\bwhere you cannot\b", re.IGNORECASE)
+    for name in lenses.LENS_NAMES:
+        outside_contract = lenses.load(name).body.split(lenses.CONTRACT_HEADING)[0]
+        for sentence in re.split(r"(?<=[.:;])\s+", " ".join(outside_contract.split())):
+            if verbs.search(sentence):
+                assert conditional.search(sentence), f"{name}: {sentence}"
+    for name in ("correctness", "edge_cases"):
+        evidence = " ".join(
+            lenses.load(name).body.split("## Evidence")[1].split("## Output Format")[0].split())
+        assert "Where you can run code, `script` is the strongest level" in evidence
+        assert "Where you cannot, `walked`" in evidence
+    assert "It still blocks" in lenses.load("correctness").body
+
+
 def test_the_contract_is_the_same_in_all_four_files_but_for_the_lens_literal():
     seen = {}
     for name in lenses.LENS_NAMES:
@@ -105,7 +125,7 @@ def test_the_ladder_sentence_of_each_lens_is_in_its_evidence_section_not_the_con
                 for name in lenses.LENS_NAMES}
 
     assert "UNPROVEN" in evidence["correctness"]
-    assert "strongest at `script`" in evidence["edge_cases"]
+    assert "Where you can run code" in evidence["edge_cases"]
     assert "mutation" in evidence["provenance"]
     assert "advisory" in evidence["clarity"]
     for name in lenses.LENS_NAMES:
@@ -167,9 +187,11 @@ def test_an_unclosed_frontmatter_is_refused(tmp_path):
             edit=lambda text: text.replace("blocking: true\n---\n", "blocking: true\n"))
 
 
-@pytest.mark.parametrize("header", ["name: [unclosed", "just a string", "- a\n- list"])
-def test_an_ill_formed_frontmatter_is_refused(tmp_path, header):
-    refused(tmp_path, "correctness", "header",
+@pytest.mark.parametrize("header, match", [("name: [unclosed", "not YAML"),
+                                           ("just a string", "not a mapping"),
+                                           ("- a\n- list", "not a mapping")])
+def test_an_ill_formed_frontmatter_is_refused(tmp_path, header, match):
+    refused(tmp_path, "correctness", match,
             edit=lambda text: "---\n" + header + "\n---\n" + contract(text))
 
 
@@ -198,7 +220,7 @@ def test_a_missing_key_is_refused(tmp_path, key):
 
 @pytest.mark.parametrize("tier", ["medium", "", "Deep", "[deep]"])
 def test_a_tier_that_is_not_deep_or_cheap_is_refused(tmp_path, tier):
-    refused(tmp_path, "correctness", "tier",
+    refused(tmp_path, "correctness", "is not one of deep, cheap|must be a tier name",
             edit=lambda text: text.replace("tier: deep", f"tier: {tier}"))
 
 
@@ -217,6 +239,13 @@ def test_a_value_of_the_wrong_type_is_refused(tmp_path, key, value):
                          for line in text.split("\n"))
 
     refused(tmp_path, "correctness", key, edit=swap)
+
+
+def test_a_file_with_crlf_line_endings_loads(tmp_path):
+    plant(tmp_path, "clarity", edit=lambda text: text.replace("\n", "\r\n"))
+    assert b"\r\n" in (tmp_path / "clarity.md").read_bytes()
+
+    assert lenses.load("clarity", tmp_path).tier == "cheap"
 
 
 def test_a_file_with_no_output_contract_is_refused(tmp_path):

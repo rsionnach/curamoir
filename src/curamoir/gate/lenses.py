@@ -86,12 +86,13 @@ def load_all(names=LENS_NAMES, root=plugin_files.LENSES):
 
 
 def _split(name, text):
-    """The header text and the body of a lens file."""
-    lines = text.split("\n")
-    if lines[0].rstrip("\r") != "---":
+    """The header text and the body of a lens file, line endings made LF so
+    the contract check sees what the header check did."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines[0] != "---":
         raise LensError(f"lens {name!r}: the file does not start with a `---` header line")
     for index in range(1, len(lines)):
-        if lines[index].rstrip("\r") == "---":
+        if lines[index] == "---":
             return "\n".join(lines[1:index]), "\n".join(lines[index + 1:])
     raise LensError(f"lens {name!r}: the header has no closing `---` line")
 

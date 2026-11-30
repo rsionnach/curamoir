@@ -30,16 +30,18 @@ considered.
 
 ## What to Read
 
-1. The diff between the base and HEAD (or the changed files)
+1. The change under review: the diff in your brief, or the changed files at HEAD
 2. The interfaces this code consumes (APIs, databases, file systems)
 3. The test files, to see what edge cases are already covered
 4. Identify what is NOT tested
 
 ## Evidence
 
-An edge case is strongest at `script`: feed the boundary input to the real
-code and paste what happened. `walked` (the failure path traced line by line)
-is the minimum for a CRITICAL.
+Where you can run code, `script` is the strongest level and the one to prefer
+for an edge case: the boundary input given to the real code, and what happened
+quoted. Where you cannot, `walked` (the failure path traced line by line, the
+lines quoted) is the strongest level you can reach; rate it `walked` and say
+so, rather than claiming more. `walked` is the minimum for a CRITICAL.
 
 ## Output Format
 

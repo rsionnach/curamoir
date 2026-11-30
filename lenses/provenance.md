@@ -35,8 +35,8 @@ Neither was a logic bug. Both were **provenance** bugs: the tests were real, ran
 
 The gate runs the mechanical checks itself: the kill check (mutating each
 changed behaviour and seeing whether the suite goes red) is the mutation
-runner's, and the execution check (did the new tests run, or skip, or collect
-nothing) and the guard check (constructs that silently neutralise a test:
+runner's, and the execution check (were the new tests collected and passed, or
+skipped, or not collected at all) and the guard check (constructs that silently neutralise a test:
 module-level skips, layout-relative paths, early returns, swallowed
 assertion errors, empty parameter lists) are round 0's. Their results are in
 your brief when there are any. Take them as given, and do not report on them
@@ -87,7 +87,7 @@ than structured values (exit codes, enums, dataclass fields).
 
 ## What to Read
 
-1. The diff between the base and HEAD
+1. The change under review: the diff in your brief, or the changed files at HEAD
 2. Every changed or added test file **in full**
 3. The specification or schema the change claims to implement; find it, and if
    you cannot find one, say so explicitly, it is itself a finding
@@ -99,7 +99,10 @@ than structured values (exit codes, enums, dataclass fields).
 Your evidence is mechanical where it can be: the gate's mutation and execution
 results, quoted from your brief, and a named real artefact for B2. A finding
 that rests only on your reading of a fixture is `cited` or `walked`; it is
-`asserted` when you cannot point at the line.
+`asserted` when you cannot point at the line. Where you cannot run code,
+`walked` (traced line by line, the lines quoted) is the strongest level you can
+reach for a finding of your own; rate it `walked` and say so, rather than
+claiming more.
 
 ## Output Format
 

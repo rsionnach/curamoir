@@ -29,16 +29,20 @@ them.
 
 ## What to Read
 
-1. The diff between the base and HEAD (or the changed files)
+1. The change under review: the diff in your brief, or the changed files at HEAD
 2. The plan/requirements, to understand what the code SHOULD do
 3. For each changed function, its callers, to verify the contract holds
 
 ## Evidence
 
-For correctness the ladder is mandatory: a CRITICAL or IMPORTANT finding below
-`script` is labelled UNPROVEN by the gate. It still blocks, but the fixer must
-verify it before acting on it, so prefer a small script run against the real
-code over a description of one.
+For correctness the ladder is mandatory. Where you can run code, `script` is
+the strongest level and the one to prefer: a small script against the real
+code is better evidence than a description of one. Where you cannot, `walked`
+(the failure path traced line by line, the lines quoted) is the strongest level
+you can reach; rate it `walked` and say so, rather than claiming more. A
+CRITICAL or IMPORTANT finding below the gate's evidence floor is labelled
+UNPROVEN by the gate. It still blocks, but the fixer must verify it before
+acting on it.
 
 ## Output Format
 
