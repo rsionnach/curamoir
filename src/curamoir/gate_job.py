@@ -300,7 +300,10 @@ def _run_step(step, checkout, scratch, source, hosted) -> rounds.StepRun:
                                              src=(checkout / "src").is_dir())
         env = green_gate.scratch_environment(checkout, env, str(scratch))
         if step.suite:
-            env["PYTEST_ADDOPTS"] = f"--junitxml={junit} --rootdir={checkout}"
+            # pytest shlex-splits PYTEST_ADDOPTS, so a path with a space in
+            # it must be quoted to stay one argument.
+            env["PYTEST_ADDOPTS"] = (f"--junitxml={shlex.quote(str(junit))} "
+                                     f"--rootdir={shlex.quote(str(checkout))}")
         argv = green_gate.isolated_argv(list(step.argv), str(checkout), str(scratch), env,
                                         hosted=hosted)
     except (green_gate.GateError, OSError) as error:
@@ -360,11 +363,13 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
     fields = ledger_fields(result, config["models"]["deep"])
     settings["ledger"] = fields
     state["round1"] = _round1_state(result, estimate)
+    # Before the round is appended, so a failed append keeps the reviewers'
+    # paid-for output (the merge can be made again from it).
+    _write_raw(settings["path"].parent, result.raw, notice)
     try:
         record.append_round(repo, bead, result.round)
     except record.RecordError as error:
         _fail(run, state, f"round 1 ran but could not be recorded: {error}", **fields)
-    _write_raw(settings["path"].parent, result.raw, notice)
     merge = result.round["merge"]
     sentence = (f"round 0 passed; round 1 reviewed {len(dispatches)} lens(es), "
                 f"{len(result.unavailable)} unavailable: {len(merge['fix_list'])} to fix, "
@@ -379,7 +384,12 @@ def ledger_fields(result, model) -> dict:
     """The job line's cost fields for a round 1 (module docstring, "The
     ledger line"): the counts summed, or both UNRECORDED when any is
     unknown, the cache counts only when above 0, and cost_usd only when
-    every call reported one."""
+    every call reported one. When no reviewer call started (each one
+    raised: no payload anywhere and nothing spent), no field at all, as the
+    sweep writes none for a run with no call."""
+    attempts = [attempt for tried in result.raw.values() for attempt in tried]
+    if result.cost_usd == 0 and all(attempt.get("payload") is None for attempt in attempts):
+        return {}
     usage = result.usage
     if any(usage.get(name) is None for name in TOKEN_FIELDS):
         fields = {"input_tokens": budget.UNRECORDED, "output_tokens": budget.UNRECORDED}

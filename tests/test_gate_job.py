@@ -18,6 +18,8 @@ wrap, never this repository's own suite.
 
 from __future__ import annotations
 
+import ast
+import datetime
 import json
 import subprocess
 import sys
@@ -28,6 +30,8 @@ import pytest
 
 from curamoir import gate_job, green_gate, os_sandbox, runner
 from curamoir.cli import main
+from curamoir.gate import record, rounds, worktrees
+from curamoir.ledger import repo_ledger
 from curamoir.scaffold import init_repo
 from tests import claude_payloads
 from tests.os_sandbox_stand_in import Absent
@@ -197,6 +201,14 @@ def gate_lines(repo):
             if line.get("kind") == "job" and line.get("job") == "gate"]
 
 
+def assert_no_run_directory(repo):
+    """Both clones and the run directory are gone, and no orphan is left
+    for doctor to report."""
+    scope = worktrees.worktrees_root(repo) / BEAD
+    assert scope.is_dir() and list(scope.iterdir()) == []
+    assert worktrees.orphans(repo) == []
+
+
 def status(repo):
     """The checkout's state, but for the ledger, which the runner writes for
     every job (committed in a real repository, new here)."""
@@ -352,6 +364,7 @@ def test_a_clean_run_records_both_rounds_and_the_raw_output_and_exits_0(
 
     # The real checkout is as it was: the record is ignored state.
     assert status(repo) == before
+    assert_no_run_directory(repo)
 
 
 @needs_ast_grep
@@ -405,6 +418,7 @@ def test_a_failing_round_0_ends_preflight_failed_and_dispatches_nothing(
     assert calls(reviewers) == []
     assert not (repo / ".curamoir" / "state" / "r5" / BEAD / "round-2").exists()
     assert gate_lines(repo)[0]["outcome"] == "failure"
+    assert_no_run_directory(repo)
 
 
 @needs_ast_grep
@@ -483,3 +497,92 @@ def test_a_suite_with_nothing_to_run_cannot_be_detected_and_is_refused(
 
     assert code == runner.EXIT_REFUSED and "no suite to run" in line["reason"]
     assert sandbox.wrapped == [] and line["record"] is None
+
+
+# --- the review's fix round: the budget's month, raw output, the ledger, quoting ------
+
+@needs_ast_grep
+def test_the_months_remainder_bounds_round_1_when_it_is_below_the_per_run_ceiling(
+        repo, capsys, reviewers, sandbox):
+    """With on_ceiling: warn the job guard lets the run through near the
+    monthly ceiling, and the pre-check then uses what is left of the month
+    ($0.10 of $15), not the per-run ceiling ($2)."""
+    path = repo / ".curamoir" / "curamoir.yaml"
+    path.write_text(path.read_text(encoding="utf-8").replace("on_ceiling: pause",
+                                                             "on_ceiling: warn"),
+                    encoding="utf-8")
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    # $14.90 on claude-sonnet-5 at $10 per million output tokens.
+    repo_ledger(repo).record(kind="job", job="sweep", reason=None, message="earlier",
+                             run_id="a1b2c3d4e5f6", outcome="success", started=now, ended=now,
+                             at=now, model="claude-sonnet-5", input_tokens=0,
+                             output_tokens=1_490_000)
+
+    code, line, _ = gate(repo, capsys)
+
+    assert code == runner.EXIT_REFUSED and line["state"] == "BUDGET"
+    assert "over the $0.10 remaining" in line["reason"]
+    assert calls(reviewers) == []
+    assert_no_run_directory(repo)
+
+
+@needs_ast_grep
+def test_a_failed_append_keeps_the_raw_output_and_the_spend(repo, capsys, reviewers, sandbox,
+                                                           monkeypatch):
+    real = record.append_round
+
+    def refuse_round_2(repo_, bead, round_):
+        if round_["kind"] == "review":
+            raise record.RecordError("disk full")
+        return real(repo_, bead, round_)
+
+    monkeypatch.setattr(record, "append_round", refuse_round_2)
+
+    code, line, _ = gate(repo, capsys)
+
+    assert code == runner.EXIT_FAILURE and line["state"] == "FAILED"
+    assert "disk full" in line["reason"]
+    raw = repo / ".curamoir" / "state" / "r5" / BEAD / "round-2"
+    assert len(list(raw.glob("*.payload.json"))) == 4
+    (ledger,) = gate_lines(repo)
+    assert ledger["outcome"] == "failure" and ledger["input_tokens"] == 4800
+    assert_no_run_directory(repo)
+
+
+def test_no_reviewer_call_that_started_writes_no_cost_fields():
+    raised = {"report_text": None, "payload": None, "stderr_tail": "",
+              "failure": "raised OSError: no such binary"}
+    result = rounds.Round1(round={}, raw={"correctness": [raised, raised]}, wall_clock_s=0.1,
+                           sum_duration_s=0.0, cost_usd=0,
+                           usage=dict.fromkeys(gate_job.TOKEN_FIELDS),
+                           unavailable=("correctness",), checkout_changed="")
+
+    assert gate_job.ledger_fields(result, "claude-opus-5") == {}
+
+
+def test_a_started_call_with_no_payload_is_unrecorded_not_free():
+    timed_out = {"report_text": None, "payload": None, "stderr_tail": "",
+                 "failure": "timed out"}
+    result = rounds.Round1(round={}, raw={"correctness": [timed_out]}, wall_clock_s=1,
+                           sum_duration_s=1, cost_usd=None,
+                           usage=dict.fromkeys(gate_job.TOKEN_FIELDS),
+                           unavailable=("correctness",), checkout_changed="")
+
+    assert gate_job.ledger_fields(result, "claude-opus-5") == {
+        "input_tokens": "unrecorded", "output_tokens": "unrecorded", "model": "claude-opus-5"}
+
+
+def test_the_suite_steps_junit_and_rootdir_survive_a_space_in_the_path(tmp_path):
+    checkout = tmp_path / "a checkout"
+    checkout.mkdir()
+    show = (sys.executable, "-c", "import os, shlex; "
+            "print(shlex.split(os.environ['PYTEST_ADDOPTS']))")
+    step = rounds.Step("suite", show, 30, suite=True)
+
+    # The hosted path launches argv as it is; the environment is the same.
+    done = gate_job.step_runner(tmp_path, hosted=True)(step, checkout)
+
+    assert done.exit == 0
+    words = ast.literal_eval(done.output.decode().strip())
+    assert words[1] == f"--rootdir={checkout}"
+    assert words[0].startswith("--junitxml=") and words[0].endswith("junit.xml")
