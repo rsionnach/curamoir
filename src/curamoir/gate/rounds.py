@@ -38,8 +38,10 @@ nothing", and a case two files fit equally makes them "cannot attribute". Round 
 repository code: the guard rules are read by ast-grep, and the test files by
 ``ast``.
 
-R5-R2 onwards (the review rounds, the merge, the loop) are the next bead's,
-in this module.
+Round 1 (R5-R2, R5-R3, R5-R9, E5-R24) is at the end of this module: the
+lens prompts, the budget pre-check made before any dispatch, the four
+reviewers run at once, and their findings merged deterministically. The fix
+rounds and the loop are the gate job's.
 """
 
 from __future__ import annotations
@@ -48,15 +50,17 @@ import ast
 import datetime
 import math
 import re
+import time
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from curamoir import plugin_files
-from curamoir.gate import record
+from curamoir import fix_step, plugin_files
+from curamoir.gate import findings, record
 from curamoir.gate.findings import fingerprint
-from curamoir.git_guard import GitGuardError, git
+from curamoir.git_guard import GitGuardError, git, verify_git_state
 from curamoir.lint import DEFAULT_TIMEOUT, LintError, run_rules
 from curamoir.principles import PrincipleError, parse_principles
 from curamoir.rules import ALWAYS_EXCLUDED, ROOT_EXCLUDED, RuleError, parse_rule
@@ -684,3 +688,216 @@ def _junit_cases(junit):
 
 def _now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---- round 1 (R5-R2, R5-R3, R5-R9, E5-R24)
+
+#: Where the caller writes the change's diff inside the review clone. The
+#: clone is throwaway and the file untracked, so it is never committed.
+REVIEW_DIFF_PATH = ".curamoir-review/change.diff"
+
+#: The budget estimate's two assumptions (E5-R24, A5): a token is about four
+#: bytes of text, and a reviewer writes at most this much before max_turns
+#: and the timeout stop it.
+CHARS_PER_TOKEN = 4
+OUTPUT_ALLOWANCE = 16000
+
+#: How much of a call's stderr the raw output keeps.
+STDERR_TAIL_CHARS = 2000
+
+
+@dataclass(frozen=True)
+class Dispatch:
+    """One reviewer to run: its lens, the model its tier maps to, that tier's
+    name (recorded) and the prompt."""
+
+    lens: object
+    model: str
+    tier: str
+    prompt: str
+
+
+@dataclass(frozen=True)
+class RoundEstimate:
+    per_lens: dict
+    total_usd: float
+
+
+@dataclass(frozen=True)
+class Round1:
+    """The first review round. `round` is ready for record.append_round;
+    `raw` keeps every attempt's output per lens (R5-R16: the merge can be
+    made again from it); `reasons` says why each UNAVAILABLE lens is."""
+
+    round: dict
+    raw: dict
+    wall_clock_s: float
+    sum_duration_s: float
+    cost_usd: object
+    usage: dict
+    unavailable: tuple
+    checkout_changed: str
+    reasons: dict = field(default_factory=dict)
+
+
+def review_prompt(lens, *, bead, base, head, diff_path, brief_text=None) -> str:
+    """The reviewer's prompt. The lens body comes last: it ends with the
+    output contract, so the contract is the prompt's last section. The lens
+    files say "the diff in your brief", so the diff file is named as that."""
+    parts = [
+        f"Round 1 review of bead {bead}, lens {lens.name}.",
+        f"Your working directory is a clone of HEAD {head}. You have the tools Read, Grep "
+        "and Glob only, and no shell, so you cannot run code: evidence tops out at "
+        "`walked`. The checkout holds the changed files as they are now; the pre-change "
+        "view of a file is not on disk, the diff carries it.",
+        f"Scope: the change {base}..{head}. File no finding outside the diff.",
+        f"The diff in your brief is the file `{diff_path}`, relative to your working "
+        "directory (function context, no colour). Read it in chunks.",
+    ]
+    if brief_text:
+        parts.append(f"Bead brief:\n{brief_text}")
+    parts.append(f"Focus: {lens.name} only \u2014 do not comment on other dimensions.")
+    parts.append(lens.body)
+    return "\n\n".join(parts)
+
+
+def write_review_diff(clone_path, base: str, head: str):
+    """Write `git diff --function-context BASE HEAD` into the review clone at
+    REVIEW_DIFF_PATH; returns (that relative path, its size in bytes)."""
+    diff = git(clone_path, "diff", "--function-context", "--no-color", "--no-ext-diff",
+               base, head, "--")
+    target = Path(clone_path) / REVIEW_DIFF_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(diff)
+    return REVIEW_DIFF_PATH, len(diff)
+
+
+def estimate_round1(dispatches, diff_bytes, prices, *, output_allowance_tokens=OUTPUT_ALLOWANCE,
+                    chars_per_token=CHARS_PER_TOKEN) -> RoundEstimate:
+    """What round 1 will cost at most, per lens, priced before any dispatch
+    (E5-R24, assumption A5): each reviewer reads its prompt and the diff
+    (bytes over `chars_per_token`) and writes `output_allowance_tokens`.
+
+    This is an estimate and nothing more. It cannot stop a running round
+    (max_turns and the timeout bound that), and it ignores the tokens of the
+    files a reviewer reads and of its turns' re-reads; the one real run
+    measures how far it is from the payload's cost (A5). UnknownModel
+    propagates: the caller refuses a round it cannot price."""
+    per_lens = {}
+    for d in dispatches:
+        tokens_in = math.ceil((len(d.prompt.encode("utf-8")) + diff_bytes) / chars_per_token)
+        per_lens[d.lens.name] = prices.cost(d.model, tokens_in, output_allowance_tokens)
+    return RoundEstimate(per_lens, sum(per_lens.values()))
+
+
+def check_budget(estimate, remaining_usd):
+    """A refusal sentence when the estimate is over what remains, else None.
+    The caller runs this before run_round1, so a refused round dispatches
+    nothing."""
+    if estimate.total_usd <= remaining_usd:
+        return None
+    shares = ", ".join(f"{name} ${usd:.2f}" for name, usd in estimate.per_lens.items())
+    return (f"round 1 is estimated at ${estimate.total_usd:.2f} ({shares}), over the "
+            f"${remaining_usd:.2f} remaining; nothing was dispatched")
+
+
+def _attempt(call, dispatch, lens_name, floor, blocking):
+    """One call and its parse: (attempt dict, parsed report or None, run)."""
+    run = call(dispatch)
+    reason = run.failure()
+    text = run.report_text()
+    parsed = None
+    if reason is None:
+        try:
+            parsed = findings.parse_report(text, lens_name, floor, (), blocking)
+        except (findings.ReportError, ValueError) as bad:
+            reason = f"report: {bad}"
+    stderr = run.run.stderr or ""
+    return ({"report_text": text, "payload": run.payload(), "stderr_tail": stderr[-STDERR_TAIL_CHARS:],
+             "failure": reason}, parsed, run)
+
+
+def _summed(runs, names):
+    """The sum of the usable counts `names` over `runs`, None if none reported."""
+    values = [v for run in runs for n in names if (v := run.usage().get(n)) is not None]
+    return sum(values) if values else None
+
+
+def _lens_entry_of(dispatch, attempts, parsed, runs):
+    seconds = sum(r.duration_s() if r.duration_s() is not None else r.wall_clock_s for r in runs)
+    entry = {
+        "model": dispatch.model, "tier": dispatch.tier, "mode": "review",
+        "tokens_in": _summed(runs, ("input_tokens", "cache_creation_input_tokens",
+                                    "cache_read_input_tokens")),
+        "tokens_out": _summed(runs, ("output_tokens",)),
+        "duration_s": seconds, "status": "ok" if parsed else "UNAVAILABLE", "skip_rule": None,
+        "findings": [], "closures": [], "closure_rejected": [], "unaccounted": [],
+        "downgrades_refused": [], "prose_unfiled": [],
+    }
+    if parsed:
+        entry.update(findings=[{**f, "status": "open"} for f in parsed["findings"]],
+                     closure_rejected=parsed["closure_rejected"], unaccounted=parsed["unaccounted"],
+                     downgrades_refused=parsed["downgrades_refused"],
+                     prose_unfiled=parsed["prose_unfiled"])
+    return entry
+
+
+def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_step, runner,
+               timeout, max_turns, blocking=findings.BLOCKING_LENSES, floor=findings.DEFAULT_FLOOR,
+               claude=None) -> Round1:
+    """Dispatch every lens at once on the one HEAD (R5-R2), retry a lens
+    once if its call or its report fails and record it UNAVAILABLE on a
+    second failure (R5-R9), merge the open sets deterministically (R5-R3)
+    and build the round for the record. `run_review` is the tests' seam.
+
+    A reviewer is read-only; if the checkout changed under it, the findings
+    stand and `checkout_changed` says what."""
+    started, clock = _now(), time.monotonic()
+
+    def call(dispatch):
+        return run_review(sandbox, dispatch.prompt, dispatch.model, timeout=timeout,
+                          max_turns=max_turns, runner=runner, claude=claude)
+
+    def review(dispatch):
+        name, attempts, runs, parsed = dispatch.lens.name, [], [], None
+        for _ in range(2):  # the first call, and one retry at the same HEAD
+            attempt, parsed, run = _attempt(call, dispatch, name, floor, blocking)
+            attempts.append(attempt)
+            runs.append(run)
+            if parsed:
+                break
+        return name, attempts, runs, parsed
+
+    with ThreadPoolExecutor(max_workers=max(1, len(dispatches))) as pool:
+        results = list(pool.map(review, dispatches))
+    wall = time.monotonic() - clock
+
+    lenses, raw, reasons, runs_all, open_sets = {}, {}, {}, [], {}
+    for dispatch, (name, attempts, runs, parsed) in zip(dispatches, results, strict=True):
+        lenses[name] = _lens_entry_of(dispatch, attempts, parsed, runs)
+        raw[name] = attempts
+        runs_all.extend(runs)
+        if parsed:
+            open_sets[name] = parsed["open_set"]
+        else:
+            reasons[name] = attempts[-1]["failure"]
+
+    changed = ""
+    for run in runs_all:
+        state = run.run.git_state
+        moved = verify_git_state(state) if state is not None else ()
+        if moved:
+            changed = "; ".join(f"{c.label} {c.change}" for c in moved)
+            break
+
+    merged = findings.merge_round(open_sets, blocking)
+    merge = {k: merged[k] for k in ("fix_list", "deferred", "deduped", "grouped")}
+    started_runs = [r for r in runs_all if r.run.started]
+    costs = [r.cost_usd() for r in started_runs]
+    usage = {name: sum(r.usage().get(name, 0) for r in runs_all) for name in fix_step._TOKEN_FIELDS}
+    round_ = {"n": n, "kind": "review", "head": head, "started": started, "ended": _now(),
+              "lenses": lenses, "merge": merge}
+    return Round1(round=round_, raw=raw, wall_clock_s=wall,
+                  sum_duration_s=sum(e["duration_s"] for e in lenses.values()),
+                  cost_usd=None if any(c is None for c in costs) else sum(costs), usage=usage,
+                  unavailable=tuple(reasons), checkout_changed=changed, reasons=reasons)

@@ -1,0 +1,434 @@
+"""gate/rounds.py round 1 (cm-8ap.29, R5-R2, R5-R3, R5-R9, E5-R24): the lens
+prompts, the budget pre-check, four reviewers at once, the retry, the
+deterministic merge and the round for the record.
+
+No test calls a model. Most use a `run_review` stand-in that returns a
+ReviewStepRun built from tests/claude_payloads.py's documented shape (values
+invented); one goes through the real run_review_step with a stand-in `claude`
+script in a git_guard sandbox, as tests/test_review_step.py does.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from curamoir.budget import PriceTable, UnknownModel
+from curamoir.fix_step import FixStepRun, ReviewStepRun
+from curamoir.gate import findings, lenses, record, rounds
+from curamoir.gate.rounds import (
+    CHARS_PER_TOKEN,
+    OUTPUT_ALLOWANCE,
+    REVIEW_DIFF_PATH,
+    Dispatch,
+    check_budget,
+    estimate_round1,
+    review_prompt,
+    run_round1,
+    write_review_diff,
+)
+from tests import claude_payloads
+
+HEAD = "a" * 40
+BASE = "b" * 40
+LENSES = lenses.load_all()
+OPTIONS = {"head": HEAD, "n": 1, "runner": None, "timeout": 5, "max_turns": 3}
+
+
+def finding(lens, severity="IMPORTANT", claim="the loop skips the last item", path="src/a.py",
+            start=3, end=5):
+    return {"lens": lens, "severity": severity, "path": path, "start_line": start,
+            "end_line": end, "claim": claim, "evidence": "walked the loop",
+            "verification_level": "walked"}
+
+
+def report(lens, *items):
+    return f"Nothing else to say.\n\nR5-FINDINGS: {json.dumps(list(items))}\n"
+
+
+def good(lens, *items, seconds=2.31, cost=0.02, usage=None, state=None):
+    payload = claude_payloads.success(report(lens, *items), cost=cost, usage=usage)
+    payload["duration_ms"] = int(seconds * 1000)
+    return ReviewStepRun(FixStepRun(("claude",), 0, json.dumps(payload), "", git_state=state),
+                         seconds)
+
+
+def broken(reason="exit"):
+    return ReviewStepRun(FixStepRun(("claude",), 1, "", f"boom {reason}"), 0.1)
+
+
+def malformed(lens):
+    payload = claude_payloads.success("I looked and it is fine.")
+    return ReviewStepRun(FixStepRun(("claude",), 0, json.dumps(payload), ""), 0.1)
+
+
+def dispatches(prompts=None):
+    return [Dispatch(LENSES[name], f"model-{LENSES[name].tier}", LENSES[name].tier,
+                     (prompts or {}).get(name, f"prompt for {name}"))
+            for name in lenses.LENS_NAMES]
+
+
+def lens_of(prompt):
+    return prompt.split("for ")[-1]
+
+
+class Seam:
+    """A run_review stand-in: per lens, a list of ReviewStepRuns handed out in
+    order (the last repeats). Records each call."""
+
+    def __init__(self, plan, delay=0):
+        self.plan, self.delay, self.calls = plan, delay, []
+        self.lock = threading.Lock()
+
+    def __call__(self, sandbox, prompt, model, **options):
+        name = lens_of(prompt)
+        with self.lock:
+            self.calls.append((name, model, options))
+            nth = sum(1 for c in self.calls if c[0] == name) - 1
+        time.sleep(self.delay)
+        runs = self.plan[name]
+        return runs[min(nth, len(runs) - 1)]
+
+    def count(self, name):
+        return sum(1 for c in self.calls if c[0] == name)
+
+
+def clean_plan():
+    return {name: [good(name)] for name in lenses.LENS_NAMES}
+
+
+def run(seam, **extra):
+    return run_round1(None, dispatches(), run_review=seam, **{**OPTIONS, **extra})
+
+
+# ---- the prompt
+
+def test_the_prompt_names_the_round_the_checkout_the_scope_and_the_diff_file():
+    lens = LENSES["correctness"]
+    prompt = review_prompt(lens, bead="cm-x.1", base=BASE, head=HEAD,
+                           diff_path=REVIEW_DIFF_PATH, brief_text="Add the thing.")
+
+    lines = prompt.split("\n\n")
+    assert lines[0] == "Round 1 review of bead cm-x.1, lens correctness."
+    assert f"clone of HEAD {HEAD}" in lines[1]
+    assert "Read, Grep and Glob only" in lines[1] and "no shell" in lines[1]
+    assert "`walked`" in lines[1] and "not on disk" in lines[1]
+    assert f"{BASE}..{HEAD}" in lines[2] and "outside the diff" in lines[2]
+    assert f"`{REVIEW_DIFF_PATH}`" in lines[3] and "diff in your brief" in lines[3]
+    assert "Add the thing." in prompt
+    focus = "Focus: correctness only \u2014 do not comment on other dimensions."
+    assert prompt.endswith(f"\n\n{focus}\n\n{lens.body}")
+
+
+def test_the_lens_body_is_last_so_the_contract_ends_the_prompt():
+    for lens in LENSES.values():
+        prompt = review_prompt(lens, bead="b", base=BASE, head=HEAD, diff_path="d")
+        assert prompt.endswith(lens.body)
+        assert prompt.rindex("## Output contract") > prompt.index("Focus:")
+        assert "Bead brief" not in prompt
+
+
+def test_write_review_diff_writes_the_function_context_diff_into_the_clone(tmp_path):
+    repo = tmp_path / "r"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "t@example.invalid")
+    git("config", "user.name", "t")
+    body = "".join(f"line {i}\n" for i in range(30))
+    (repo / "a.txt").write_text(body, encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    base = git("rev-parse", "HEAD")
+    (repo / "a.txt").write_text(body.replace("line 15\n", "changed\n"), encoding="utf-8")
+    git("commit", "-qam", "change")
+
+    path, size = write_review_diff(repo, base, git("rev-parse", "HEAD"))
+
+    written = (repo / path).read_bytes()
+    assert path == ".curamoir-review/change.diff" and size == len(written) > 0
+    assert b"-line 15" in written and b"+changed" in written
+    assert b"\x1b[" not in written
+
+
+# ---- the budget pre-check
+
+PRICES = PriceTable({"model-deep": {"input": 15.0, "output": 75.0},
+                     "model-cheap": {"input": 1.0, "output": 5.0}})
+
+
+def test_the_estimate_is_priced_from_prompt_bytes_the_diff_and_the_output_allowance():
+    assert (CHARS_PER_TOKEN, OUTPUT_ALLOWANCE) == (4, 16000)
+    ds = [Dispatch(LENSES["correctness"], "model-deep", "deep", "x" * 1000),
+          Dispatch(LENSES["clarity"], "model-cheap", "cheap", "y" * 401)]
+
+    estimate = estimate_round1(ds, 3000, PRICES)
+
+    # correctness: ceil(4000/4) = 1000 in, 16000 out at 15 / 75 per million
+    deep = (1000 * 15.0 + 16000 * 75.0) / 1_000_000
+    # clarity: ceil(3401/4) = 851 in at 1 / 5
+    cheap = (851 * 1.0 + 16000 * 5.0) / 1_000_000
+    assert deep == pytest.approx(1.215) and cheap == pytest.approx(0.080851)
+    assert estimate.per_lens == {"correctness": pytest.approx(deep), "clarity": pytest.approx(cheap)}
+    assert estimate.total_usd == pytest.approx(deep + cheap)
+
+
+def test_the_estimate_counts_bytes_not_characters():
+    one = estimate_round1([Dispatch(LENSES["clarity"], "model-cheap", "cheap", "é" * 400)],
+                          0, PRICES, output_allowance_tokens=0)
+
+    assert one.total_usd == pytest.approx(200 * 1.0 / 1_000_000)  # 800 bytes / 4
+
+
+def test_an_unpriced_model_propagates():
+    with pytest.raises(UnknownModel):
+        estimate_round1([Dispatch(LENSES["clarity"], "mystery", "cheap", "p")], 0, PRICES)
+
+
+def test_check_budget_refuses_an_over_budget_round_naming_both_figures_and_each_share():
+    estimate = estimate_round1(dispatches(), 10_000, PRICES)
+
+    refusal = check_budget(estimate, 1.00)
+
+    assert refusal is not None
+    assert f"${estimate.total_usd:.2f}" in refusal and "$1.00" in refusal
+    for name, usd in estimate.per_lens.items():
+        assert f"{name} ${usd:.2f}" in refusal
+    assert check_budget(estimate, estimate.total_usd) is None
+    assert check_budget(estimate, 100.0) is None
+
+
+def test_an_over_budget_round_dispatches_nothing_when_the_documented_order_is_followed():
+    seam = Seam(clean_plan())
+
+    def gate(remaining):
+        estimate = estimate_round1(dispatches(), 10_000, PRICES)
+        refusal = check_budget(estimate, remaining)
+        if refusal:
+            return refusal, None
+        return None, run(seam)
+
+    refusal, result = gate(0.50)
+
+    assert refusal and result is None and seam.calls == []
+    assert gate(500.0)[0] is None and len(seam.calls) == 4
+
+
+# ---- the round
+
+def test_the_four_lenses_run_at_once_on_one_head():
+    barrier = threading.Barrier(4, timeout=10)  # all four must be in a call together
+    inner = Seam(clean_plan(), delay=0.3)
+
+    def seam(sandbox, prompt, model, **options):
+        barrier.wait()
+        return inner(sandbox, prompt, model, **options)
+
+    result = run(seam)
+
+    assert sorted(c[0] for c in inner.calls) == sorted(lenses.LENS_NAMES)
+    assert result.round["head"] == HEAD and result.round["n"] == 1
+    assert {c[2]["timeout"] for c in inner.calls} == {5}
+    assert {c[2]["max_turns"] for c in inner.calls} == {3}
+
+
+def test_the_round_wall_clock_is_less_than_the_sum_of_the_lens_durations():
+    plan = {name: [good(name, seconds=0.4)] for name in lenses.LENS_NAMES}
+    seam = Seam(plan, delay=0.4)
+
+    result = run(seam)
+
+    assert result.sum_duration_s == pytest.approx(1.6)
+    assert result.wall_clock_s < result.sum_duration_s
+    assert result.wall_clock_s < 1.2  # four sequential sleeps would take 1.6s
+
+
+def test_a_lens_entry_carries_the_record_keys_and_the_tokens_it_used():
+    usage = {"input_tokens": 100, "output_tokens": 40,
+             "cache_creation_input_tokens": 10, "cache_read_input_tokens": 5}
+    plan = clean_plan()
+    plan["correctness"] = [good("correctness", finding("correctness"), usage=usage, cost=0.5)]
+
+    result = run(Seam(plan))
+    entry = result.round["lenses"]["correctness"]
+
+    assert set(entry) == set(record.LENS_KEYS)
+    assert (entry["model"], entry["tier"], entry["mode"]) == ("model-deep", "deep", "review")
+    assert (entry["tokens_in"], entry["tokens_out"]) == (115, 40)
+    assert entry["status"] == "ok" and entry["skip_rule"] is None and entry["closures"] == []
+    assert entry["duration_s"] == pytest.approx(2.31)
+    [f] = entry["findings"]
+    assert f["status"] == "open" and len(f["fingerprint"]) == 16
+    assert result.usage == {"input_tokens": 100 + 3 * 1200, "output_tokens": 40 + 3 * 340,
+                            "cache_creation_input_tokens": 10, "cache_read_input_tokens": 5}
+    assert result.cost_usd == pytest.approx(0.5 + 3 * 0.02)
+    assert list(result.round["lenses"]) == list(lenses.LENS_NAMES)
+
+
+def test_a_failed_lens_is_retried_once_at_the_same_head_then_recorded_unavailable():
+    plan = clean_plan()
+    plan["edge_cases"] = [broken("one"), malformed("edge_cases")]
+    seam = Seam(plan)
+
+    result = run(seam)
+
+    assert seam.count("edge_cases") == 2 and seam.count("correctness") == 1
+    entry = result.round["lenses"]["edge_cases"]
+    assert entry["status"] == "UNAVAILABLE" and entry["findings"] == []
+    assert result.unavailable == ("edge_cases",)
+    assert "R5-FINDINGS" in result.reasons["edge_cases"]
+    first, second = result.raw["edge_cases"]
+    assert first["failure"] == "exit 1" and "boom one" in first["stderr_tail"]
+    assert first["report_text"] is None and first["payload"] is None
+    assert second["report_text"] == "I looked and it is fine."
+    assert second["payload"]["result"] == "I looked and it is fine."
+    assert entry["duration_s"] == pytest.approx(0.1 + 2.31)  # the first has no payload: its wall-clock
+
+
+def test_a_good_second_attempt_makes_the_lens_ok_and_sums_both_attempts():
+    plan = clean_plan()
+    plan["provenance"] = [broken(), good("provenance", finding("provenance"), cost=0.1)]
+
+    result = run(Seam(plan))
+    entry = result.round["lenses"]["provenance"]
+
+    assert entry["status"] == "ok" and len(entry["findings"]) == 1
+    assert result.unavailable == ()
+    assert [a["failure"] for a in result.raw["provenance"]] == ["exit 1", None]
+    assert entry["duration_s"] == pytest.approx(0.1 + 2.31)
+    assert entry["tokens_in"] == 1200  # the failed attempt reported none
+    assert result.cost_usd is None  # a call that ran reported no cost: not a total
+
+
+def test_unreported_usage_is_none_not_zero():
+    payload = claude_payloads.success(report("clarity"))
+    del payload["usage"]
+    plan = clean_plan()
+    plan["clarity"] = [ReviewStepRun(FixStepRun(("c",), 0, json.dumps(payload), ""), 1.0)]
+
+    entry = run(Seam(plan)).round["lenses"]["clarity"]
+
+    assert entry["tokens_in"] is None and entry["tokens_out"] is None
+
+
+def test_an_unavailable_advisory_lens_does_not_block_and_the_round_still_merges():
+    plan = clean_plan()
+    plan["clarity"] = [broken()]
+    plan["correctness"] = [good("correctness", finding("correctness"))]
+
+    result = run(Seam(plan))
+
+    assert result.unavailable == ("clarity",)
+    merge = result.round["merge"]
+    assert set(merge) == {"fix_list", "deferred", "deduped", "grouped"}
+    assert merge["fix_list"] == [result.round["lenses"]["correctness"]["findings"][0]["fingerprint"]]
+
+
+def test_a_round_where_every_lens_is_unavailable_still_builds():
+    result = run(Seam({name: [broken()] for name in lenses.LENS_NAMES}))
+
+    assert set(result.unavailable) == set(lenses.LENS_NAMES)
+    assert result.round["merge"]["fix_list"] == []
+
+
+def test_the_merge_is_reproducible_from_the_raw_output_alone():
+    plan = {
+        "correctness": [good("correctness", finding("correctness"),
+                             finding("correctness", "MINOR", "a naming slip", "src/b.py", 9, 9))],
+        "edge_cases": [broken(), good("edge_cases", finding("edge_cases", claim="the loop skips the last item"))],
+        "provenance": [good("provenance")],
+        "clarity": [good("clarity", finding("clarity", "IMPORTANT", "an unclear name", "src/c.py", 1, 2))],
+    }
+
+    result = run(Seam(plan))
+    ok = {name: attempts[-1]["report_text"] for name, attempts in result.raw.items()
+          if name not in result.unavailable}
+    again = findings.merge_from_raw(ok, floor=findings.DEFAULT_FLOOR)["merge"]
+
+    assert result.round["merge"] == {k: again[k] for k in result.round["merge"]}
+    assert result.round["merge"]["fix_list"]  # the check is not vacuous
+
+
+def test_the_round_is_accepted_by_the_record(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (["init", "-q", "-b", "main"], ["config", "user.email", "t@example.invalid"],
+                 ["config", "user.name", "t"], ["commit", "-q", "--allow-empty", "-m", "x"]):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True,
+                          capture_output=True, text=True).stdout.strip()
+    record.start(repo, "cm-x.1", repo_name="r", branch="b", base=head, head=head)
+    plan = clean_plan()
+    plan["correctness"] = [good("correctness", finding("correctness"))]
+    plan["clarity"] = [broken()]
+
+    result = run_round1(None, dispatches(), run_review=Seam(plan), **{**OPTIONS, "head": head})
+    saved = record.append_round(repo, "cm-x.1", result.round)
+
+    [stored] = saved["rounds"]
+    assert stored["lenses"]["clarity"]["status"] == "UNAVAILABLE"
+    assert stored["lenses"]["correctness"]["findings"][0]["claim"] == "the loop skips the last item"
+    assert stored["kind"] == "review" and stored["merge"] == result.round["merge"]
+
+
+# ---- through the real review step
+
+def stand_in(tmp_path, results, writes=None):
+    """A stand-in `claude` answering by the lens named in its prompt, writing
+    `writes` (path -> text) into its working directory."""
+    script = tmp_path / "bin" / "claude"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"results = {results!r}\n"
+        f"for path, text in {dict(writes or {})!r}.items():\n"
+        "    open(path, 'w', encoding='utf-8').write(text)\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "print(json.dumps(results[prompt.split('lens ')[1].split('.')[0]]))\n", encoding="utf-8")
+    script.chmod(0o755)
+    return str(script)
+
+
+def real_results():
+    return {name: claude_payloads.success(report(name, *([finding(name)] if name == "correctness" else [])))
+            for name in lenses.LENS_NAMES}
+
+
+def real_dispatches():
+    return [Dispatch(LENSES[n], "some-model", LENSES[n].tier,
+                     review_prompt(LENSES[n], bead="cm-x.1", base=BASE, head=HEAD, diff_path="d"))
+            for n in lenses.LENS_NAMES]
+
+
+def test_the_real_review_step_runs_four_stand_in_reviewers_in_one_sandbox(sandboxed, tmp_path):
+    claude = stand_in(tmp_path, real_results())
+
+    result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
+                        head=sandboxed.base, n=1, runner=rounds.fix_step.LOCAL_RUNNER,
+                        timeout=60, max_turns=3, claude=claude)
+
+    assert result.unavailable == () and result.checkout_changed == ""
+    assert [e["status"] for e in result.round["lenses"].values()] == ["ok"] * 4
+    assert len(result.round["merge"]["fix_list"]) == 1
+    assert result.cost_usd == pytest.approx(0.08)
+
+
+def test_a_reviewer_that_changes_the_checkout_is_recorded_and_the_findings_stand(sandboxed, tmp_path):
+    claude = stand_in(tmp_path, real_results(), writes={".gitattributes": "* text\n"})
+
+    result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
+                        head=sandboxed.base, n=1, runner=rounds.fix_step.LOCAL_RUNNER,
+                        timeout=60, max_turns=3, claude=claude)
+
+    assert ".gitattributes" in result.checkout_changed
+    assert len(result.round["merge"]["fix_list"]) == 1 and result.unavailable == ()
