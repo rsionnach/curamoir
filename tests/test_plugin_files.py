@@ -109,7 +109,7 @@ def test_a_package_without_the_copy_is_never_installed(tmp_path):
 
 # --- the installed layout's hook command ------------------------------------------------
 
-def installed_command(python=sys.executable):
+def installed_command(python):
     settings = fix_step.pretooluse_settings(installed=True, python=python)
     (entry,) = settings["hooks"]["PreToolUse"]
     (hook,) = entry["hooks"]
@@ -169,16 +169,31 @@ def test_only_exit_0_with_a_pretooluse_deny_is_a_deny_claude_code_acts_on(
     assert is_a_deny_claude_code_acts_on(returncode, stdout) is acted_on
 
 
-def test_installed_the_hook_runs_the_module_with_the_running_interpreter():
+def test_the_installed_interpreter_imports_this_checkout_under_dash_i(installed_python):
+    """cm-afyh: the installed-layout tests run conftest's installed_python,
+    not sys.executable, whose `-I` import is whatever curamoir the starting
+    environment has installed (another tree's in a clone or a worktree,
+    unreadable in the OS sandbox). It imports this checkout's."""
+    ran = subprocess.run([installed_python, "-I", "-c",
+                          "import curamoir.hooks.pretooluse as m; print(m.__file__)"],
+                         capture_output=True, text=True, timeout=60)
+
+    assert installed_python != sys.executable
+    assert ran.returncode == 0, ran.stderr
+    assert Path(ran.stdout.strip()) == REPO_ROOT / "src" / "curamoir" / "hooks" / "pretooluse.py"
+
+
+def test_installed_the_hook_runs_the_module_with_the_running_interpreter(installed_python):
     """No launcher script and no checkout: the interpreter running the sweep
     has cúramóir importable (it is running it), so the hook is that
-    interpreter running the hook's module. `-I` so the clone (the hook's
+    interpreter running the hook's module. (Here that interpreter is
+    conftest's installed_python, which has this checkout's.) `-I` so the clone (the hook's
     working directory) is not put on sys.path and no PYTHONPATH sends the
     import elsewhere."""
-    entry, hook = installed_command()
+    entry, hook = installed_command(installed_python)
 
     assert shlex.split(hook["command"]) == [
-        sys.executable, "-I", "-m", "curamoir.hooks.pretooluse"]
+        installed_python, "-I", "-m", "curamoir.hooks.pretooluse"]
     registered = json.loads(plugin_files.HOOKS_JSON.read_text(encoding="utf-8"))
     (plugin_entry,) = registered["hooks"]["PreToolUse"]
     assert entry["matcher"] == plugin_entry["matcher"] == "Bash"
@@ -186,12 +201,13 @@ def test_installed_the_hook_runs_the_module_with_the_running_interpreter():
         k: v for k, v in plugin_entry["hooks"][0].items() if k != "command"}
 
 
-def test_installed_an_interpreter_path_with_spaces_and_quotes_is_one_word(tmp_path):
-    """A stand-in at such a path that runs this interpreter, so the `-I`
+def test_installed_an_interpreter_path_with_spaces_and_quotes_is_one_word(tmp_path,
+                                                                          installed_python):
+    """A stand-in at such a path that runs the installed interpreter, so the `-I`
     import check passes and only the quoting is under test."""
     python = tmp_path / "it's a \"venv\"" / "bin" / "python"
     python.parent.mkdir(parents=True)
-    python.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n",
+    python.write_text(f"#!/bin/sh\nexec {shlex.quote(installed_python)} \"$@\"\n",
                       encoding="utf-8")
     python.chmod(0o755)
     python = str(python)
@@ -216,7 +232,8 @@ def test_installed_with_no_interpreter_to_name_the_denylist_cannot_load(python):
     '"${CLAUDE_PLUGIN_ROOT}"/scripts/other-launcher',
     '"${CLAUDE_PLUGIN_ROOT}"/scripts/curamoir-hook-../policy',
 ], ids=["no-such-module", "arguments", "not-a-hook-launcher", "traversal"])
-def test_installed_a_command_with_no_module_to_run_is_refused(tmp_path, monkeypatch, command):
+def test_installed_a_command_with_no_module_to_run_is_refused(tmp_path, monkeypatch, command,
+                                                              installed_python):
     """Only the exact launcher form maps to a module; anything else would be
     a guess at what to run in its place, and a guessed denylist is no
     denylist. Refused, so the fix step never runs."""
@@ -227,16 +244,16 @@ def test_installed_a_command_with_no_module_to_run_is_refused(tmp_path, monkeypa
     monkeypatch.setattr(plugin_files, "HOOKS_JSON", hooks_json)
 
     with pytest.raises(ValueError):
-        fix_step.pretooluse_settings(installed=True, python=sys.executable)
+        fix_step.pretooluse_settings(installed=True, python=installed_python)
 
 
-def test_installed_the_command_denies_rm_rf_inside_a_job(tmp_path):
+def test_installed_the_command_denies_rm_rf_inside_a_job(tmp_path, installed_python):
     """The command the installed layout writes, run through a shell as Claude
     Code runs a command hook, with the payload's `cwd` a cúramóir repository
     and CURAMOIR_JOB set, denies `rm -rf build/`. (Here the interpreter is
     the test's own; the wheel test runs the installed one.)"""
     (tmp_path / ".curamoir").mkdir()
-    _entry, hook = installed_command()
+    _entry, hook = installed_command(installed_python)
     payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash",
                "tool_input": {"command": "rm -rf build/"}, "cwd": str(tmp_path)}
 
@@ -280,7 +297,8 @@ def ask_about_rm_rf(argv_or_command, cwd, repo, pythonpath=None):
                           cwd=cwd, env=env, timeout=60)
 
 
-def test_installed_the_command_denies_rm_rf_whatever_curamoir_the_clone_plants(tmp_path):
+def test_installed_the_command_denies_rm_rf_whatever_curamoir_the_clone_plants(
+        tmp_path, installed_python):
     """cm-60c (R5 provenance): what `-I` is in the command for, run rather
     than read. The clone (the hook's working directory) holds a `curamoir`
     package whose pretooluse module allows everything, and PYTHONPATH names
@@ -293,7 +311,7 @@ def test_installed_the_command_denies_rm_rf_whatever_curamoir_the_clone_plants(t
     (clone / ".curamoir").mkdir(parents=True)
     planted_package(clone, marker, "working-directory")
     planted_package(elsewhere, marker, "pythonpath")
-    _entry, hook = installed_command()
+    _entry, hook = installed_command(installed_python)
 
     ran = ask_about_rm_rf(hook["command"], clone, clone, pythonpath=elsewhere)
 
@@ -305,7 +323,8 @@ def test_installed_the_command_denies_rm_rf_whatever_curamoir_the_clone_plants(t
 
 
 @pytest.mark.parametrize("planted_in", PLANTED_IN)
-def test_each_planted_curamoir_is_what_runs_without_dash_i(tmp_path, planted_in):
+def test_each_planted_curamoir_is_what_runs_without_dash_i(tmp_path, planted_in,
+                                                           installed_python):
     """The fixture above is live: the installed command with `-I` taken
     out and nothing else changed, run with one planted package alone (in
     the working directory, or in a directory PYTHONPATH names with the
@@ -316,7 +335,7 @@ def test_each_planted_curamoir_is_what_runs_without_dash_i(tmp_path, planted_in)
     (clone / ".curamoir").mkdir(parents=True)
     elsewhere.mkdir()
     planted_package(clone if planted_in == "working-directory" else elsewhere, marker, planted_in)
-    _entry, hook = installed_command()
+    _entry, hook = installed_command(installed_python)
     with_dash_i = shlex.split(hook["command"])
     without = [word for word in with_dash_i if word != "-I"]
     assert with_dash_i == [without[0], "-I", *without[1:]]
@@ -345,14 +364,14 @@ def test_installed_an_interpreter_that_cannot_import_the_hook_under_dash_i_is_re
         fix_step.pretooluse_settings(installed=True, python=str(tmp_path / "absent"))
 
 
-def test_installed_the_import_is_checked_under_dash_i(tmp_path):
+def test_installed_the_import_is_checked_under_dash_i(tmp_path, installed_python):
     """A stand-in that runs this interpreter except when `-I` is among its
     arguments, where it fails as a cúramóir reachable only through user
     site-packages would: the check must use `-I`, so it is refused."""
     python = tmp_path / "python"
     python.write_text(
         "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -I ] && exit 1; done\n"
-        f"exec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
+        f"exec {shlex.quote(installed_python)} \"$@\"\n", encoding="utf-8")
     python.chmod(0o755)
 
     with pytest.raises(ValueError, match="cannot import"):

@@ -10,6 +10,17 @@ directory, never in its working tree:
 UTC time, the pid and a random suffix), so two runs never share a name.
 Each mutation worktree is ``git worktree add --detach <head>``.
 
+**The gate's clone** (cm-afyh). ``RunWorktrees.clone(base_ref)`` makes the
+throwaway clone a gate runs round 0 in (``git_guard.prepare_sandbox``)
+inside the same run directory, not in the system temporary directory where
+the sweep's goes. WHY here: a clone is as much the run's as a worktree, and
+this directory already has what a killed run needs, the owner lock and
+doctor's orphan report, so nothing new has to be locked or reported; and on
+Linux the OS sandbox grants nothing under ``/tmp`` (``os_sandbox.granted``),
+so a suite that tests the sandbox itself cannot run from a clone there.
+The directory is where the repository is, so it is outside ``/tmp`` unless
+the repository itself is in it.
+
 **Ownership.** A run holds an exclusive flock on ``owner.lock`` in its run
 directory for as long as it lives, and writes ``owner.json`` (pid, start
 time, base, head) beside it for a reader. The kernel drops the lock when the
@@ -20,8 +31,10 @@ reused pid cannot make a dead run look alive.
 **Lifecycle** (R5-R41). ``RunWorktrees`` is a context manager: on exit,
 inside ``TerminationSignals``' held phase so a second signal cannot cut it
 short, every worktree it made is removed with ``git worktree remove
---force``, the run directory goes (before the lock is let go), and ``git
-worktree prune`` runs only if one of them could not be removed. A run
+--force``, every clone goes (``git_guard.remove_tree``, which loosens what
+a test run locked), the run directory goes (before the lock is let go), and
+``git worktree prune`` runs only if one of them could not be removed; the
+directory then stays where it is, an orphan once the lock is let go. A run
 killed outright (SIGKILL) cannot do that; its directory is then an orphan,
 which the next run names on stderr and ``/curamoir:doctor`` reports
 (``orphans``, ``ORPHAN_SENTENCE``).
@@ -47,7 +60,7 @@ import shutil
 from pathlib import Path
 
 from curamoir.config import RunnerKind
-from curamoir.git_guard import GitGuardError, git
+from curamoir.git_guard import GitGuardError, git, prepare_sandbox, remove_tree
 from curamoir.termination import TerminationSignals
 
 ROOT_NAME = "r5-worktrees"
@@ -60,7 +73,9 @@ DEFAULT_MAX_PARALLEL = 2
 #: doctor's sentence for an orphan, also printed when a run starts.
 ORPHAN_SENTENCE = ("orphan R5 worktree run {path} (scope {scope}): its run is not alive; "
                    "remove each worktree in it with `git worktree remove --force <path>`, "
-                   "then the directory, and run `git worktree prune`")
+                   "then the directory (a gate's clone in it is a plain directory; if "
+                   "removing it is refused, a test run locked something in it: `chmod -R "
+                   "u+rwx` the directory first), and run `git worktree prune`")
 
 
 class WorktreeError(Exception):
@@ -98,7 +113,8 @@ def _new_run_id() -> str:
 class RunWorktrees:
     """The worktrees of one run (module docstring). ``add(head)`` makes the
     next ``mutation-<n>`` worktree and returns its path; leaving the context
-    removes them all."""
+    removes them all. ``clone(base_ref)`` makes a throwaway clone at
+    ``base_ref`` in the run directory, removed on leaving too."""
 
     def __init__(self, repo, scope: str | None, *, base: str, head: str):
         self.repo = Path(repo)
@@ -108,6 +124,7 @@ class RunWorktrees:
         self.base, self.head = base, head
         self.created: list = []
         self.removed: list = []
+        self.clones: list = []
         self._lock = None
         self._count = 0
 
@@ -143,6 +160,20 @@ class RunWorktrees:
         self.created.append(str(path))
         return path
 
+    def clone(self, base_ref):
+        """A ``git_guard.Sandbox`` at ``base_ref`` inside the run directory
+        (module docstring, "The gate's clone"). WorktreeError if it cannot
+        be made; prepare_sandbox removes what it made then, and what it
+        could not remove (it only warns) is removed or reported on leaving
+        the run (_leftovers)."""
+        try:
+            sandbox = prepare_sandbox(self.repo, base_ref, parent=str(self.directory))
+        except GitGuardError as error:
+            raise WorktreeError(f"a clone could not be made in {self.directory}: "
+                                f"{error}") from error
+        self.clones.append(sandbox)
+        return sandbox
+
     def __exit__(self, *exc):
         with TerminationSignals() as signals:
             signals.hold()
@@ -155,6 +186,16 @@ class RunWorktrees:
                     self.removed.append(path)
                 except GitGuardError as error:
                     problems.append(f"{path}: {error}")
+            for sandbox in self.clones:
+                try:
+                    sandbox.cleanup()
+                except GitGuardError as error:
+                    problems.append(str(error))
+            for leftover in self._leftovers():
+                try:
+                    remove_tree(leftover, what="a directory left in the run directory")
+                except GitGuardError as error:
+                    problems.append(str(error))
             if problems:
                 # Only when one of this run's own removals failed: a plain
                 # prune would also drop the user's worktrees whose
@@ -177,6 +218,22 @@ class RunWorktrees:
         if problems and exc[0] is None:
             raise CleanupError("worktrees could not be removed: " + "; ".join(problems))
         return False
+
+    def _leftovers(self) -> list:
+        """Every directory still in the run directory that is neither one
+        of this run's worktrees nor one of its clones (each already tried):
+        a clone whose making failed and whose removal failed too (clone),
+        say. WHY they are looked for: the clean branch
+        of __exit__ renames the run directory to a dot name and removes it
+        ignoring errors, so anything it could not take would be left where
+        neither ``orphans`` nor doctor looks."""
+        tried = {*self.created, *(str(sandbox.path.parent) for sandbox in self.clones)}
+        try:
+            return sorted(str(entry) for entry in self.directory.iterdir()
+                          if entry.is_dir() and not entry.is_symlink()
+                          and str(entry) not in tried)
+        except OSError:
+            return []
 
     def _close_lock(self):
         if self._lock is not None:

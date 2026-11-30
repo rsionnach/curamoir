@@ -655,6 +655,171 @@ def test_the_file_replaced_during_the_baseline_is_not_written(repo):
     assert seen["after"] == "REPLACED = 1"
 
 
+def test_the_gates_clone_is_made_in_the_run_directory_and_goes_with_it(repo):
+    """cm-afyh: the clone a gate runs round 0 in is the run's, beside its
+    worktrees under the git common directory, so it is under the owner lock
+    and outside the system temporary directory; it is a checkout of the
+    commit asked for, and leaving the run removes it even where a test run
+    left a directory locked."""
+    head = _git(repo, "rev-parse", "HEAD")
+    with worktrees.RunWorktrees(repo, "cm-x", base=head, head=head) as trees:
+        sandbox = trees.clone(head)
+        assert sandbox.path.parent.parent == trees.directory
+        assert trees.directory.parent == worktrees.worktrees_root(repo) / "cm-x"
+        assert sandbox.base == head
+        assert (sandbox.path / "src" / "pkg" / "core.py").read_text(encoding="utf-8") == CORE
+        locked = sandbox.path / "locked"
+        (locked / "deeper").mkdir(parents=True)
+        locked.chmod(0o000)
+    assert not trees.directory.exists()
+    assert worktrees.orphans(repo) == []
+    assert list((worktrees.worktrees_root(repo) / "cm-x").iterdir()) == []
+
+
+def test_a_clone_that_cannot_be_made_is_a_worktree_error_and_leaves_nothing(repo):
+    head = _git(repo, "rev-parse", "HEAD")
+    with worktrees.RunWorktrees(repo, None, base=head, head=head) as trees:
+        with pytest.raises(worktrees.WorktreeError, match="a clone could not be made"):
+            trees.clone("no-such-ref")
+        assert trees.clones == []
+        assert sorted(p.name for p in trees.directory.iterdir()) == sorted(
+            [worktrees.OWNER_LOCK, worktrees.OWNER_FILE])
+
+
+def test_a_clone_neither_made_nor_removed_is_reported_not_hidden(repo, monkeypatch):
+    """prepare_sandbox only warns when it cannot remove what a failed clone
+    left. The run does not know that directory as a clone, so leaving
+    looks for it: here it is removed (a locked directory in it and all);
+    in the next test's way, when it cannot be, the run directory stays an
+    orphan rather than going under a dot name nothing reports."""
+    head = _git(repo, "rev-parse", "HEAD")
+    real = worktrees.prepare_sandbox
+
+    def made_then_refused(source, base_ref, parent=None, **kwargs):
+        sandbox = real(source, base_ref, parent=parent, **kwargs)
+        (sandbox.path / "locked" / "deeper").mkdir(parents=True)
+        (sandbox.path / "locked").chmod(0o000)
+        raise worktrees.GitGuardError("the clone did not come out as documented")
+
+    monkeypatch.setattr(worktrees, "prepare_sandbox", made_then_refused)
+    with worktrees.RunWorktrees(repo, "cm-x", base=head, head=head) as trees:
+        with pytest.raises(worktrees.WorktreeError, match="a clone could not be made"):
+            trees.clone(head)
+        (left,) = [p for p in trees.directory.iterdir() if p.is_dir()]
+        assert trees.clones == []
+    assert not left.exists() and not trees.directory.exists()
+    assert list((worktrees.worktrees_root(repo) / "cm-x").iterdir()) == []
+
+    monkeypatch.setattr(worktrees, "remove_tree", _refuse_to_remove)
+    with pytest.raises(worktrees.CleanupError, match="could not be removed; delete it by hand"), \
+            worktrees.RunWorktrees(repo, "cm-x", base=head, head=head) as trees, \
+            pytest.raises(worktrees.WorktreeError):
+        trees.clone(head)
+    monkeypatch.undo()
+    assert worktrees.orphans(repo) == [(trees.directory, "cm-x")]
+    assert list((worktrees.worktrees_root(repo) / "cm-x").iterdir()) == [trees.directory]
+    worktrees.remove_tree(trees.directory)
+
+
+def test_a_symlink_in_the_run_directory_is_not_taken_for_a_leftover(repo, tmp_path):
+    """Leaving the run looks for directories it did not make; a symlink to
+    one is not one of them (remove_tree refuses a symlink, so it would turn
+    a clean run into a CleanupError), and what it names is never touched."""
+    head = _git(repo, "rev-parse", "HEAD")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept").write_text("kept\n", encoding="utf-8")
+    with worktrees.RunWorktrees(repo, "cm-x", base=head, head=head) as trees:
+        (trees.directory / "link").symlink_to(outside, target_is_directory=True)
+    assert not trees.directory.exists()
+    assert (outside / "kept").read_text(encoding="utf-8") == "kept\n"
+
+
+def test_a_run_directory_that_cannot_be_listed_still_ends_the_run(repo, monkeypatch):
+    """If the run directory cannot be listed when the run leaves, the run
+    still removes what it made and lets its lock go; the listing's OSError
+    does not escape __exit__."""
+    head = _git(repo, "rev-parse", "HEAD")
+    with worktrees.RunWorktrees(repo, "cm-x", base=head, head=head) as trees:
+        sandbox = trees.clone(head)
+
+        def unlistable(self):
+            raise OSError("listing refused")
+
+        monkeypatch.setattr(type(trees.directory), "iterdir", unlistable)
+    monkeypatch.undo()
+    assert not sandbox.path.exists() and not trees.directory.exists()
+    assert worktrees.orphans(repo) == []
+
+
+def _refuse_to_remove(root, what="the sandbox"):
+    raise worktrees.GitGuardError(f"{what} at {root} could not be removed; delete it by hand")
+
+
+def test_the_orphan_sentence_says_what_to_do_when_removal_is_refused():
+    sentence = worktrees.ORPHAN_SENTENCE.format(path="/r/run", scope="cm-x")
+
+    assert "git worktree remove --force" in sentence and "git worktree prune" in sentence
+    assert "chmod -R u+rwx" in sentence
+
+
+def test_a_clone_that_cannot_be_removed_is_a_cleanup_error_and_stays_an_orphan(
+        repo, monkeypatch):
+    """What is left is reported, never hidden: the run directory keeps its
+    name, so once the lock is let go it is an orphan doctor names."""
+    head = _git(repo, "rev-parse", "HEAD")
+
+    def refuse(self):
+        raise worktrees.GitGuardError("the sandbox at X could not be removed; delete it by hand")
+
+    with pytest.raises(worktrees.CleanupError, match="could not be removed; delete it by hand"), \
+            worktrees.RunWorktrees(repo, "cm-x", base=head, head=head) as trees:
+        sandbox = trees.clone(head)
+        monkeypatch.setattr(type(sandbox), "cleanup", refuse)
+    monkeypatch.undo()
+    assert worktrees.orphans(repo) == [(trees.directory, "cm-x")]
+    assert sandbox.path.is_dir()
+    sandbox.cleanup()
+
+
+def test_a_run_killed_outright_leaves_its_clone_in_an_orphan_doctor_reports(repo, tmp_path):
+    """SIGKILL: nothing of the run's cleans up. The clone is then inside a
+    run directory whose lock is free, which doctor reports."""
+    ready = tmp_path / "ready"
+    script = tmp_path / "hold.py"
+    script.write_text(textwrap.dedent(f"""
+        import sys, time
+        from pathlib import Path
+        from curamoir.gate import worktrees
+        head = sys.argv[2]
+        with worktrees.RunWorktrees(sys.argv[1], "cm-x", base=head, head=head) as trees:
+            sandbox = trees.clone(head)
+            Path({str(ready)!r}).write_text(str(sandbox.path))
+            time.sleep(600)
+        """), encoding="utf-8")
+    process = subprocess.Popen([sys.executable, str(script), str(repo),
+                                _git(repo, "rev-parse", "HEAD")])
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists() or not ready.read_text():
+            assert time.monotonic() < deadline and process.poll() is None
+            time.sleep(0.05)
+        clone = ready.read_text()
+        assert worktrees.orphans(repo) == []
+    finally:
+        process.send_signal(signal.SIGKILL)
+        process.wait(timeout=30)
+
+    ((orphan, scope),) = worktrees.orphans(repo)
+    assert scope == "cm-x" and os.path.commonpath([clone, str(orphan)]) == str(orphan)
+    assert os.path.isdir(clone)
+    (repo / ".curamoir").mkdir()
+    found = [f for f in doctor.diagnose(repo, tools={"ast-grep": True, "bd": True, "gh": True,
+                                                     "claude": True})
+             if f.check == "worktrees"]
+    assert [f.level for f in found] == ["warning"] and str(orphan) in found[0].detail
+
+
 def test_a_worktree_that_cannot_be_removed_is_a_cleanup_error_and_prunes(repo, monkeypatch):
     head = _git(repo, "rev-parse", "HEAD")
     calls, real = [], worktrees.git
