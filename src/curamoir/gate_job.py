@@ -1,0 +1,452 @@
+"""cm-8ap.29: `curamoir run gate`, the R5 gate's thin slice as a job (E5-R23).
+
+    curamoir run gate --repo <root> --bead <id> --base <sha> --head <sha>
+                      [--branch <name>] [--brief <path>]
+
+runs round 0 (gate/rounds.run_round0) in a clone of HEAD, then the budget
+pre-check and one round of the four round-1 reviewers at once
+(gate/rounds.run_round1) in a second clone, and records both in the bead's
+record (gate/record.py), as ``runner.JOBS["gate"]``. It is a slice run in
+shadow beside the bridge: there is no fixer, no verify round and no verdict
+that gates anything (Rob's D4, 2026-11-30).
+
+**Output** (Rob's D4). Exactly one JSON object on stdout for every outcome,
+refusals and failures included (``state_line``); the run's sentence on
+stderr. ``verdict`` is always null. ``state`` is REVIEWED (exit 0, round 0
+passed and round 1 ran, UNAVAILABLE lenses included), PREFLIGHT_FAILED or
+FAILED (exit 1), BUDGET or REFUSED (exit 3). The record's own BUDGET and
+PREFLIGHT_FAILED verdicts are the record's ending states, not a CLEAN.
+
+**Round 0 runs only in the OS sandbox locally** (R5-R44). Every step is
+launched through ``green_gate.isolated_argv``, the sweep's own wrapping, after
+the sandbox's self-test has passed on the clone; a missing sandbox refuses
+the run before any step, and there is no unsandboxed path. On a hosted runner
+the VM is the boundary, as for the sweep. Each step gets green_gate's
+allowlisted environment and a fresh HOME and TMPDIR in a scratch directory
+made in the run directory, not under ``/tmp``, since on Linux the sandbox
+grants nothing there and a suite that tests the sandbox itself fails from it
+(cm-afyh).
+
+**When the record starts.** After round 0 has a result to write, not before:
+a refusal found while preparing (no sandbox, no suite command, a test path
+round 0 refuses) then leaves no record, which would otherwise block the next
+run, since this slice has no flag to replace one.
+
+**The ledger line** (Rob, 2026-11-30). It names ``models.deep``, its token
+counts are summed over every reviewer call and ``cost_usd`` is the sum of the
+payloads' ``total_cost_usd``. A count round 1 could not total is written as
+``budget.UNRECORDED``, as the sweep writes one (sweep_job.line_cost_fields),
+and an unknown cost is left out.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import shlex
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+# Before budget, which cannot be imported first: it imports guards.context,
+# and the guards package imports budget.Budget back.
+import curamoir.guards  # noqa: F401
+from curamoir import budget, fix_step, green_gate
+from curamoir.config import ConfigError
+from curamoir.gate import lenses, record, rounds, worktrees
+from curamoir.git_guard import (
+    GitGuardError,
+    OutputCapExceeded,
+    git,
+    remove_tree,
+    resolve_base,
+    run_in_group,
+)
+from curamoir.guards.reasons import Reason
+from curamoir.guards.result import Refusal
+from curamoir.lint import _which_ast_grep
+from curamoir.repo_config import strict_config
+
+#: The tests' seam for the reviewers' binary: None leaves run_fix_step's own
+#: default, so this module never names it (cm-c60).
+CLAUDE = None
+
+#: The suite step's name in the record (config refuses it as a step name).
+SUITE = "suite"
+#: Round 1's number in the record: round 0 is the first.
+REVIEW_ROUND = 2
+#: How much of each stream a round-0 step keeps (the record keeps the last
+#: record.PREFLIGHT_TAIL_CHARS characters), and the output past which a step
+#: is killed, as green_gate bounds a test run.
+STEP_TAIL_BYTES = 1 << 20
+STEP_OUTPUT_CAP = 256 << 20
+SEVERITIES = ("CRITICAL", "IMPORTANT", "MINOR")
+TOKEN_FIELDS = ("input_tokens", "output_tokens", budget.CACHE_WRITE_FIELD,
+                budget.CACHE_READ_FIELD)
+
+
+class _Stop(Exception):
+    """The run has reported its outcome; nothing more is done."""
+
+
+def run_gate_job(repo, run, *, bead, base, head, branch=None, brief=None, emit, notice):
+    """The job's body: `run` reports the outcome (a JobRun); `emit(text)`
+    writes the state line on stdout, `notice(text)` one line on stderr."""
+    state = {"job": "gate", "bead": bead, "base": base, "head": head, "state": None,
+             "verdict": None, "record": None, "round0": None, "round1": None, "reason": None}
+    try:
+        with contextlib.suppress(_Stop):
+            _gate(Path(repo), run, state, bead=bead, base=base, head=head, branch=branch,
+                  brief=brief, notice=notice)
+    except BaseException as crash:
+        if state["state"] in (None, "REVIEWED"):
+            state.update(state="FAILED", reason=f"{type(crash).__name__}: {crash}")
+        emit(state_line(state))
+        raise
+    emit(state_line(state))
+
+
+def state_line(state) -> str:
+    return json.dumps(state, sort_keys=True)
+
+
+def _refuse(run, state, reason, sentence, kind="REFUSED"):
+    state.update(state=kind, reason=sentence)
+    run.refused(Refusal(reason, sentence))
+    raise _Stop
+
+
+def _fail(run, state, sentence, kind="FAILED", **fields):
+    state.update(state=kind, reason=sentence)
+    run.failed(sentence, **fields)
+    raise _Stop
+
+
+def _gate(repo, run, state, *, bead, base, head, branch, brief, notice):
+    settings = _prepare(repo, run, state, bead=bead, base=base, head=head, brief=brief)
+    base, head = state["base"], state["head"]
+    try:
+        with worktrees.RunWorktrees(repo, bead, base=base, head=head) as trees:
+            _in_run_directory(repo, run, state, trees, settings, bead=bead, base=base,
+                              head=head, branch=branch, notice=notice)
+    except worktrees.CleanupError as error:
+        # Raised on leaving only when nothing else was on its way out: the
+        # round stands, the clean-up after it failed.
+        _fail(run, state, f"{run.message or 'the gate ran'}; then {error}",
+              **settings.get("ledger", {}))
+    except worktrees.WorktreeError as error:
+        if state["record"] is None:
+            _refuse(run, state, Reason.SANDBOX, f"the gate's run directory could not be "
+                                                f"made: {error}")
+        _fail(run, state, f"the gate could not go on: {error}")
+
+
+def _prepare(repo, run, state, *, bead, base, head, brief):
+    """Everything checked before anything is made: any failure is a refusal
+    with no record and nothing run."""
+    try:
+        path = record.record_path(repo, bead)
+    except record.RecordError as error:
+        _refuse(run, state, Reason.GUARD_ERROR, str(error))
+    for name, value in (("base", base), ("head", head)):
+        try:
+            # Pinned to the commit now: the clones are made later, and a ref
+            # could have moved by then.
+            state[name] = resolve_base(repo, value)
+        except GitGuardError as error:
+            _refuse(run, state, Reason.SANDBOX, f"--{name} {value!r} does not name a commit "
+                                                f"here ({error})")
+    brief_text = None
+    if brief is not None:
+        try:
+            brief_text = Path(brief).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            _refuse(run, state, Reason.GUARD_ERROR, f"the brief {brief} cannot be read: {error}")
+    try:
+        config = strict_config(repo)
+    except ConfigError as error:
+        _refuse(run, state, Reason.GUARD_ERROR, f"curamoir.yaml cannot be loaded: {error}")
+    try:
+        loaded = lenses.load_all()
+    except lenses.LensError as error:
+        _refuse(run, state, Reason.GUARD_ERROR, f"the lens files cannot be used: {error}")
+    gate = config["gate"]
+    tiers = {name: gate["tiers"][name]["review"] for name in lenses.LENS_NAMES}
+    models = {name: config["models"][tier] for name, tier in tiers.items()}
+    prices = budget.PriceTable(config["budget"]["prices"])
+    for model in sorted(set(models.values()) | {config["models"]["deep"]}):
+        try:
+            prices.cost(model, 0, 0)
+        except budget.UnknownModel:
+            _refuse(run, state, Reason.BUDGET, f"model {model!r} is not in budget.prices, so "
+                                               "round 1 cannot be priced before it runs")
+    if path.exists():
+        _refuse(run, state, Reason.GUARD_ERROR, f"a gate record for {bead} already exists at "
+                                                f"{_relative(repo, path)}; this slice does not "
+                                                "replace one")
+    return {"config": config, "lenses": loaded, "tiers": tiers, "models": models,
+            "prices": prices, "brief": brief_text, "path": path}
+
+
+def _in_run_directory(repo, run, state, trees, settings, *, bead, base, head, branch, notice):
+    config = settings["config"]
+    gate = config["gate"]
+    hosted = run.runner.hosted
+    try:
+        checkout = trees.clone(head)
+    except worktrees.WorktreeError as error:
+        _refuse(run, state, Reason.SANDBOX, f"round 0's clone could not be made: {error}")
+    if not hosted:
+        try:
+            green_gate.check_sandbox(str(checkout.path), green_gate.sandbox_environment(
+                repo, root=str(checkout.path)))
+        except green_gate.GateError as error:
+            _refuse(run, state, Reason.SANDBOX, f"round 0 did not run: {error}")
+    steps = _steps(run, state, gate, checkout)
+    try:
+        result = rounds.run_round0(
+            checkout.path, base=base, head=head, steps=steps,
+            run=step_runner(repo, trees.directory, hosted=hosted),
+            test_paths=gate["test_paths"], test_excludes=gate["test_excludes"],
+            ast_grep=_which_ast_grep(), n=1)
+    except rounds.Round0Error as error:
+        _refuse(run, state, Reason.GUARD_ERROR, f"round 0 did not run: {error}")
+    state["round0"] = {"passed": result.passed, "failed_steps": list(result.failed_steps),
+                       "findings": len(result.findings)}
+    try:
+        record.start(repo, bead, repo_name=repo.resolve().name,
+                     branch=branch or _current_branch(repo), base=base, head=head)
+    except record.RecordError as error:
+        _refuse(run, state, Reason.GUARD_ERROR, str(error))
+    state["record"] = _relative(repo, settings["path"])
+    try:
+        rounds.write_round0(repo, bead, result)
+    except record.RecordError as error:
+        _fail(run, state, f"round 0 ran but could not be recorded: {error}")
+    if not result.passed:
+        why = (f"failed step(s) {', '.join(result.failed_steps)}" if result.failed_steps
+               else f"{len(result.findings)} finding(s)")
+        _fail(run, state, f"round 0 failed ({why}); the gate ends PREFLIGHT_FAILED and no "
+                          "reviewer was dispatched", kind="PREFLIGHT_FAILED")
+    _round1(repo, run, state, trees, settings, bead=bead, base=base, head=head, notice=notice)
+
+
+def _steps(run, state, gate, checkout) -> list:
+    round0 = gate["round0"]
+    timeout = round0["timeout_seconds"]
+    steps = [rounds.Step(name, tuple(shlex.split(command)), timeout)
+             for name, command in round0["steps"].items()]
+    suite = round0["suite"].strip()
+    if not suite:
+        chosen = green_gate.resolve_test_command(checkout)
+        if chosen.command is None:
+            _refuse(run, state, Reason.TEST_GATE, f"round 0 has no suite to run: {chosen.why}")
+        suite = chosen.command
+    try:
+        argv = tuple(shlex.split(suite))
+    except ValueError as error:
+        _refuse(run, state, Reason.GUARD_ERROR, f"the suite command {suite!r} does not split "
+                                                f"into a command: {error}")
+    steps.append(rounds.Step(SUITE, argv, timeout, suite=True))
+    return steps
+
+
+def step_runner(source, scratch_parent, *, hosted):
+    """Round 0's run function (gate/rounds.RunFunction): each step in the
+    checkout, launched as green_gate launches a test run (module docstring,
+    "Round 0 runs only in the OS sandbox locally"), in its own process group
+    with the step's timeout. The suite step also writes JUnit XML, through
+    PYTEST_ADDOPTS so the command is left as written, with ``--rootdir`` the
+    checkout so its cases are named for the checkout's modules.
+
+    ``output`` is the step's stdout then its stderr, each its last
+    STEP_TAIL_BYTES: the record keeps far less (its tail) and counts what was
+    kept in ``output_bytes``."""
+
+    def run(step, checkout):
+        checkout = Path(checkout)
+        scratch = tempfile.mkdtemp(prefix="gate-step-", dir=str(scratch_parent))
+        try:
+            return _run_step(step, checkout, Path(scratch), source, hosted)
+        finally:
+            remove_tree(scratch, what="a round-0 step's scratch directory")
+
+    return run
+
+
+def _run_step(step, checkout, scratch, source, hosted) -> rounds.StepRun:
+    junit = scratch / "junit.xml"
+    started = time.monotonic()
+    try:
+        env = green_gate.sandbox_environment(source, root=str(checkout),
+                                             src=(checkout / "src").is_dir())
+        env = green_gate.scratch_environment(checkout, env, str(scratch))
+        if step.suite:
+            env["PYTEST_ADDOPTS"] = f"--junitxml={junit} --rootdir={checkout}"
+        argv = green_gate.isolated_argv(list(step.argv), str(checkout), str(scratch), env,
+                                        hosted=hosted)
+    except (green_gate.GateError, OSError) as error:
+        return rounds.StepRun(None, f"could not be launched: {error}".encode(), 0.0)
+    try:
+        done = run_in_group(argv, cwd=str(checkout), env=env, timeout=step.timeout,
+                            tail_bytes=STEP_TAIL_BYTES, max_output_bytes=STEP_OUTPUT_CAP)
+        code, output = done.returncode, (done.stdout or b"") + (done.stderr or b"")
+    except OutputCapExceeded as capped:
+        code = None
+        output = ((capped.output or b"") + (capped.stderr or b"")
+                  + f"\n[killed: its output passed {STEP_OUTPUT_CAP >> 20} MiB]".encode())
+    except subprocess.TimeoutExpired as expired:
+        code = None
+        output = ((expired.output or b"") + (expired.stderr or b"")
+                  + f"\n[killed after {step.timeout:g}s with its process group]".encode())
+    except OSError as error:
+        code, output = None, f"could not start: {error}".encode()
+    duration = time.monotonic() - started
+    xml = None
+    if step.suite:
+        try:
+            xml = junit.read_bytes()
+        except OSError:
+            xml = None
+    return rounds.StepRun(code, output, duration, xml)
+
+
+def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
+    config = settings["config"]
+    try:
+        review = trees.clone(head)
+        # Before any reviewer starts, so the diff file is in the git-state
+        # baseline each review snapshots.
+        diff_path, diff_bytes = rounds.write_review_diff(review.path, base, head)
+    except (worktrees.WorktreeError, GitGuardError, OSError) as error:
+        _fail(run, state, f"round 1's clone could not be made: {error}")
+    dispatches = [
+        rounds.Dispatch(lens, settings["models"][name], settings["tiers"][name],
+                        rounds.review_prompt(lens, bead=bead, base=base, head=head,
+                                             diff_path=diff_path,
+                                             brief_text=settings["brief"]))
+        for name, lens in settings["lenses"].items()]
+    estimate = rounds.estimate_round1(dispatches, diff_bytes, settings["prices"])
+    over = rounds.check_budget(estimate, _remaining(run, config, settings["prices"]))
+    if over is not None:
+        try:
+            record.set_verdict(repo, bead, "BUDGET", tree_sha=_tree(repo, head), head_sha=head,
+                               at=_utc(run))
+        except (record.RecordError, GitGuardError) as error:
+            _fail(run, state, f"{over}; and the BUDGET verdict could not be recorded: {error}")
+        _refuse(run, state, Reason.BUDGET, over, kind="BUDGET")
+    review_options = config["gate"]["review"]
+    result = rounds.run_round1(review, dispatches, head=head, n=REVIEW_ROUND,
+                               runner=run.runner, timeout=review_options["timeout_seconds"],
+                               max_turns=review_options["max_turns"], claude=CLAUDE)
+    fields = ledger_fields(result, config["models"]["deep"])
+    settings["ledger"] = fields
+    state["round1"] = _round1_state(result, estimate)
+    try:
+        record.append_round(repo, bead, result.round)
+    except record.RecordError as error:
+        _fail(run, state, f"round 1 ran but could not be recorded: {error}", **fields)
+    _write_raw(settings["path"].parent, result.raw, notice)
+    merge = result.round["merge"]
+    sentence = (f"round 0 passed; round 1 reviewed {len(dispatches)} lens(es), "
+                f"{len(result.unavailable)} unavailable: {len(merge['fix_list'])} to fix, "
+                f"{len(merge['deferred'])} deferred; recorded in {state['record']}")
+    if result.checkout_changed:
+        sentence += f"; a reviewer changed its checkout ({result.checkout_changed})"
+    state.update(state="REVIEWED", reason=None)
+    run.succeeded(sentence, **fields)
+
+
+def ledger_fields(result, model) -> dict:
+    """The job line's cost fields for a round 1 (module docstring, "The
+    ledger line"): the counts summed, or both UNRECORDED when any is
+    unknown, the cache counts only when above 0, and cost_usd only when
+    every call reported one."""
+    usage = result.usage
+    if any(usage.get(name) is None for name in TOKEN_FIELDS):
+        fields = {"input_tokens": budget.UNRECORDED, "output_tokens": budget.UNRECORDED}
+    else:
+        fields = {"input_tokens": usage["input_tokens"],
+                  "output_tokens": usage["output_tokens"]}
+        for name in (budget.CACHE_WRITE_FIELD, budget.CACHE_READ_FIELD):
+            if usage[name] > 0:
+                fields[name] = usage[name]
+    fields["model"] = model
+    if fix_step.usable_number(result.cost_usd):
+        fields["cost_usd"] = result.cost_usd
+    return fields
+
+
+def _round1_state(result, estimate) -> dict:
+    lenses_ = {}
+    for name, entry in result.round["lenses"].items():
+        counts = dict.fromkeys(SEVERITIES, 0)
+        for finding in entry["findings"]:
+            if finding.get("severity") in counts:
+                counts[finding["severity"]] += 1
+        lenses_[name] = {"status": entry["status"], "model": entry["model"], "findings": counts}
+    merge = result.round["merge"]
+    return {"wall_clock_s": round(result.wall_clock_s, 3),
+            "sum_duration_s": round(result.sum_duration_s, 3),
+            "cost_usd": result.cost_usd, "estimate_usd": estimate.total_usd,
+            "tokens": {name: result.usage.get(name) for name in TOKEN_FIELDS},
+            "lenses": lenses_, "fix_list": len(merge["fix_list"]),
+            "deferred": len(merge["deferred"]), "unavailable": list(result.unavailable),
+            "checkout_changed": result.checkout_changed}
+
+
+def _write_raw(directory: Path, raw: dict, notice) -> None:
+    """Every attempt's report and payload beside the record (the record's
+    lens entries have no key for them): ``round-2/<lens>-<attempt>.report.md``
+    and ``.payload.json``. A write that fails is a notice; the round stands."""
+    target = directory / f"round-{REVIEW_ROUND}"
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        for name, attempts in raw.items():
+            for number, attempt in enumerate(attempts, 1):
+                if attempt.get("report_text") is not None:
+                    (target / f"{name}-{number}.report.md").write_text(
+                        attempt["report_text"], encoding="utf-8")
+                if attempt.get("payload") is not None:
+                    (target / f"{name}-{number}.payload.json").write_text(
+                        json.dumps(attempt["payload"], indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8")
+    except (OSError, TypeError, ValueError) as error:
+        notice(f"round 1's raw output could not all be written to {target}: {error}")
+
+
+def _remaining(run, config, prices) -> float:
+    """What round 1 may spend: the per-run ceiling, or the month's remainder
+    when that is smaller and can be computed (a ledger naming a model the
+    table does not price cannot)."""
+    ceilings = config["budget"]
+    remaining = ceilings["per_run_ceiling_usd"]
+    try:
+        spent = budget.month_to_date(run.ledger, prices, run.now()).usd
+    except budget.UnknownModel:
+        return remaining
+    return min(remaining, ceilings["monthly_ceiling_usd"] - spent)
+
+
+def _current_branch(repo) -> str:
+    try:
+        name = git(repo, "symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1))
+    except GitGuardError:
+        return "HEAD"
+    return name.decode("utf-8", "replace").strip() or "HEAD"
+
+
+def _tree(repo, head) -> str:
+    return git(repo, "rev-parse", f"{head}^{{tree}}").decode("ascii").strip()
+
+
+def _utc(run) -> str:
+    return run.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _relative(repo, path) -> str:
+    try:
+        return Path(path).relative_to(repo).as_posix()
+    except ValueError:
+        return str(path)

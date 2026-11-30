@@ -197,7 +197,11 @@ The table doubles as the checklist. Rows switch to **working** as their epics la
 is a helper and has no row. `curamoir run mutations` has no slash command: it
 runs a brief's mutation list with no model, making each mutation in a
 throwaway worktree and checking that its tests fail
-([The mutation runner](docs/mutation-runner.md)).
+([The mutation runner](docs/mutation-runner.md)). Nor has `curamoir run gate`,
+the R5 gate's thin slice, run in shadow beside the bridge: round 0 in the OS
+sandbox, then the four round-1 reviewers at once, recorded under
+`.curamoir/state/r5/<bead>/`. It has no fixer and no verdict that gates
+anything.
 
 ## Guardrails
 
