@@ -149,7 +149,7 @@ def run_round0(repo, *, base: str, head: str, steps: Sequence[Step], run: RunFun
     repo = Path(repo).resolve()
     _check_steps(steps)
     scope = _check_test_paths(test_paths, "test_paths")
-    excluded = _check_test_paths(test_excludes, "test_excludes", empty=True)
+    excluded = _check_test_excludes(test_excludes, scope)
     _check_checkout(repo, base, head)
     started = _now()
 
@@ -270,6 +270,30 @@ def _check_test_paths(paths, name, empty=False) -> tuple:
             raise Round0Error(f"test path {root!r} in {name} is not a plain repo-relative path")
         scope.append("/".join(parts))
     return tuple(scope)
+
+
+def _check_test_excludes(excludes, scope: tuple) -> tuple:
+    """``excludes`` as normalised paths, refusing what would blind round 0
+    (cm-awk items 1 and 2).
+
+    A glob is refused rather than matched: ``_under`` compares whole path
+    prefixes, so ``**/fixtures`` would match nothing and the files it was
+    meant to keep out would be checked, or (worse for the reader) look
+    excluded. An exclude equal to, or a parent of, a ``test_paths`` root
+    (``"."`` is the parent of every one) removes every changed test from the
+    R5-R33 checks while the round passes."""
+    if isinstance(excludes, Sequence) and not isinstance(excludes, str):
+        for entry in excludes:
+            if isinstance(entry, str) and any(c in entry for c in "*?["):
+                raise Round0Error(f"test_excludes entry {entry!r} has a glob character: globs are "
+                                  "not matched, so name each directory or file")
+    excluded = _check_test_paths(excludes, "test_excludes", empty=True)
+    for entry, exclude in zip(excludes, excluded, strict=True):
+        for root in scope:
+            if exclude == "" or root == exclude or root.startswith(exclude + "/"):
+                raise Round0Error(f"test_excludes entry {entry!r} covers the whole of test path "
+                                  f"{root or '.'!r}, which would turn off every R5-R33 check")
+    return excluded
 
 
 def _under(path: str, roots: tuple) -> bool:

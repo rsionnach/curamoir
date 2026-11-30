@@ -88,6 +88,10 @@ TIMEOUT_SECONDS = WholeRange(1, 86400)
 #: clean kill check; above 64 it is a typo, not a machine.
 MAX_PARALLEL_WORKTREES = WholeRange(1, 64)
 
+#: gate.review.max_turns (cm-8ap.29): a reviewer's turn bound. WHY not COUNT:
+#: 0 would let a reviewer do nothing and read as a clean pass.
+MAX_REVIEW_TURNS = WholeRange(1, 1000)
+
 #: The promotion ladder's window and threshold (E4-R1). WHY not COUNT: a
 #: threshold of 0 makes every principle a candidate whether or not it was
 #: ever fixed, and a window of 0 days counts nothing, so promotion silently
@@ -142,7 +146,23 @@ DEFAULTS = {
     # cm-8ap.19 (spec R5-R40): mutation worktrees at once on the local
     # runner; a hosted runner uses its core count, capped at 8, or this
     # value if curamoir.yaml sets a lower one (gate.worktrees.max_parallel).
-    "gate": {"worktrees": {"max_parallel": 2}},
+    "gate": {
+        "worktrees": {"max_parallel": 2},
+        # cm-8ap.29 (spec R5-R1): round 0's steps run in order before the
+        # suite, as {name: command}; "" for the suite means the sweep's
+        # detection on the clone.
+        "round0": {"steps": {}, "suite": "", "timeout_seconds": 1800},
+        "test_paths": ["tests"],
+        "test_excludes": [],
+        # R5-R55: a tier per lens, review mode only in this slice.
+        "tiers": {
+            "correctness": {"review": "deep"},
+            "edge_cases": {"review": "deep"},
+            "provenance": {"review": "deep"},
+            "clarity": {"review": "cheap"},
+        },
+        "review": {"max_turns": 40, "timeout_seconds": 1200},
+    },
     "sweep": {
         "max_open_prs": 3,
         "max_files_per_pr": 20,
@@ -233,7 +253,16 @@ SCHEMA = {
         "random_extra": COUNT,
         "backoff": {"clean_rounds_to_double": COUNT, "max_interval": STRING},
     },
-    "gate": {"worktrees": {"max_parallel": MAX_PARALLEL_WORKTREES}},
+    "gate": {
+        "worktrees": {"max_parallel": MAX_PARALLEL_WORKTREES},
+        "round0": {"steps": MAPPING, "suite": STRING, "timeout_seconds": TIMEOUT_SECONDS},
+        "test_paths": STRING_LIST,
+        "test_excludes": STRING_LIST,
+        # `none` is not a tier here: the round-1 lenses always run (cm-8ap.29).
+        "tiers": {lens: {"review": ("deep", "cheap")}
+                  for lens in ("correctness", "edge_cases", "provenance", "clarity")},
+        "review": {"max_turns": MAX_REVIEW_TURNS, "timeout_seconds": TIMEOUT_SECONDS},
+    },
     "sweep": {
         "max_open_prs": COUNT, "max_files_per_pr": COUNT,
         "test_command": STRING, "test_timeout_seconds": TIMEOUT_SECONDS, "max_test_runs": COUNT,
@@ -524,6 +553,32 @@ def _check_scalar(path, given, expected, problems):
             problems.append(f"{path}: expected a {MAPPING}, got {_type_name(given)}")
         elif path.endswith("prices"):
             _check_price_table(path, given, problems)
+        elif path == "gate.round0.steps":
+            _check_round0_steps(path, given, problems)
+
+
+def _check_round0_steps(path, steps, problems):
+    """Each step is a non-empty name (not the reserved `suite`) and a command
+    that shlex-splits to a non-empty argv, so a typo is named here and not
+    raised from inside a gate run."""
+    import shlex
+
+    for name, command in steps.items():
+        where = f"{path}.{name}"
+        if not isinstance(name, str) or not name.strip():
+            problems.append(f"{path}: step names are non-empty strings (got {name!r})")
+        elif name == "suite":
+            problems.append(f"{where}: `suite` is reserved for gate.round0.suite")
+        if not isinstance(command, str):
+            problems.append(f"{where}: expected a command {STRING}, got {_type_name(command)}")
+            continue
+        try:
+            argv = shlex.split(command)
+        except ValueError as error:
+            problems.append(f"{where}: {command!r} does not split into a command ({error})")
+            continue
+        if not argv:
+            problems.append(f"{where}: the command is empty")
 
 
 def _check_globs(path, globs, problems):

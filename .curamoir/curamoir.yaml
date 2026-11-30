@@ -143,3 +143,19 @@ smoke:
   # before an evaluator finds it.
   command: "bash scripts/quickstart.sh"
   container: "python:3.12-slim"
+
+# The R5 gate (cm-8ap.29), shown as a comment because it is not yet read
+# from here: uncomment to configure it. Round 0 runs `steps` in order, then
+# `suite`, before any model is asked anything.
+#
+# gate:
+#   round0:
+#     steps:
+#       lint: "uv run curamoir-lint"
+#       ruff: "uv run ruff check src tests"
+#     # Not `uv run pytest -q`: uv is unreachable inside the OS sandbox (bwrap),
+#     # so the command measured green there (cm-afyh) is the interpreter's own.
+#     suite: "python3 -m pytest -q"
+#     timeout_seconds: 1800
+#   test_paths: [tests]
+#   test_excludes: []

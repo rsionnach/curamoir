@@ -841,6 +841,30 @@ def test_excluded_test_paths_and_the_whole_repository(repo):
             if f["path"] == "other/test_elsewhere.py"] == ["no-early-return-in-test"]
 
 
+@pytest.mark.parametrize("excludes, paths, message", [
+    ((".",), ("tests",), r"covers the whole of test path 'tests'"),
+    (("tests",), ("tests",), r"covers the whole of test path"),
+    (("tests/",), ("tests/unit",), r"covers the whole of test path"),
+    (("tests",), ("tests/unit", "other"), r"covers the whole of test path 'tests/unit'"),
+    ((".",), (".",), r"covers the whole of test path '\.'"),
+    (("tests/**/fixtures",), ("tests",), r"'tests/\*\*/fixtures'.*globs are not matched"),
+    (("tests/fix?ures",), ("tests",), r"globs are not matched"),
+    (("tests/[ab]",), ("tests",), r"globs are not matched"),
+])
+def test_an_exclude_that_blinds_round_0_is_refused(repo, excludes, paths, message):
+    base = _git(repo, "rev-parse", "HEAD")
+
+    with pytest.raises(Round0Error, match=message):
+        run_round0(repo, base=base, head=base, steps=(LINT, SUITE), run=pytest_run,
+                   test_paths=paths, test_excludes=excludes, ast_grep=AST_GREP)
+
+
+def test_an_exclude_beside_or_below_a_test_path_is_not_refused():
+    for paths, excludes in ((("tests",), ("tests/fixtures",)), (("tests",), ("tests_other",)),
+                            ((".",), ("tests/fixtures",)), (("tests/unit",), ("tests/unit_extra",))):
+        rounds._check_test_excludes(excludes, rounds._check_test_paths(paths, "test_paths"))
+
+
 @needs_ast_grep
 def test_a_step_that_moves_head_fails_the_round(repo):
     base = _git(repo, "rev-parse", "HEAD")
