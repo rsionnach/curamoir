@@ -11,8 +11,11 @@ script in a git_guard sandbox, as tests/test_review_step.py does.
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 
@@ -434,6 +437,158 @@ def test_a_reviewer_that_changes_the_checkout_is_recorded_and_the_findings_stand
     assert len(result.round["merge"]["fix_list"]) == 1 and result.unavailable == ()
 
 
+def test_a_reviewer_that_edits_or_adds_an_ordinary_file_is_recorded(sandboxed, tmp_path):
+    tracked = next(p for p in sorted(sandboxed.path.rglob("*.py")) if ".git" not in p.parts)
+    relative = tracked.relative_to(sandboxed.path).as_posix()
+    write_review_diff(sandboxed.path, sandboxed.base, sandboxed.base)  # before any review, as gate_job does
+    claude = stand_in(tmp_path, real_results(), writes={relative: "edited = True\n",
+                                                         "new.py": "x = 1\n"})
+
+    result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
+                        head=sandboxed.base, n=1, runner=rounds.fix_step.LOCAL_RUNNER,
+                        timeout=60, max_turns=3, claude=claude)
+
+    assert relative in result.checkout_changed and "new.py" in result.checkout_changed
+    assert REVIEW_DIFF_PATH not in result.checkout_changed
+    assert ".gitattributes" not in result.checkout_changed
+    assert len(result.round["merge"]["fix_list"]) == 1 and result.unavailable == ()
+
+
+def test_the_review_diff_file_alone_is_not_a_checkout_change(sandboxed, tmp_path):
+    write_review_diff(sandboxed.path, sandboxed.base, sandboxed.base)
+    claude = stand_in(tmp_path, real_results())
+
+    result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
+                        head=sandboxed.base, n=1, runner=rounds.fix_step.LOCAL_RUNNER,
+                        timeout=60, max_turns=3, claude=claude)
+
+    assert result.checkout_changed == ""
+
+
+# ---- stopping: a terminated round kills its reviewers and retries nothing
+
+def test_an_interrupt_from_one_call_starts_no_retry_of_the_others():
+    plan = {name: [broken(name)] for name in lenses.LENS_NAMES}  # each would retry
+    inner = Seam(plan, delay=0.5)
+
+    def seam(sandbox, prompt, model, **options):
+        if lens_of(prompt) == "clarity":
+            raise KeyboardInterrupt
+        return inner(sandbox, prompt, model, **options)
+
+    kept = {}
+    with pytest.raises(KeyboardInterrupt):
+        run(seam, kept=kept)
+
+    assert {name: inner.count(name) for name in ("correctness", "edge_cases", "provenance")} \
+        == {"correctness": 1, "edge_cases": 1, "provenance": 1}
+    assert [a["failure"] for a in kept["correctness"]] == ["exit 1"]
+    assert kept["clarity"] == []
+
+
+STOP_DRIVER = textwrap.dedent('''\
+    import json, sys
+    from curamoir import fix_step
+    from curamoir.gate import lenses, rounds
+    from curamoir.git_guard import prepare_sandbox
+    from curamoir.termination import Terminated, TerminationSignals
+
+    repo, parent, claude, out = sys.argv[1:5]
+    kept = {}
+    with prepare_sandbox(repo, "HEAD", parent=parent) as sandbox:
+        dispatches = [rounds.Dispatch(lens, "some-model", lens.tier,
+                                      rounds.review_prompt(lens, bead="cm-x.1", base=sandbox.base,
+                                                           head=sandbox.base, diff_path="d"))
+                      for lens in lenses.load_all().values()]
+        with TerminationSignals():
+            try:
+                rounds.run_round1(sandbox, dispatches, head=sandbox.base, n=1,
+                                  runner=fix_step.LOCAL_RUNNER, timeout=300, max_turns=3,
+                                  claude=claude, kept=kept)
+            except Terminated:
+                with open(out, "w", encoding="utf-8") as handle:
+                    json.dump(kept, handle)
+    ''')
+
+
+def sleeping_stand_in(tmp_path, results, starts):
+    """A stand-in `claude` that appends `<lens> <pid>` to `starts` and then
+    answers at once for correctness, but sleeps 120 s first for every other
+    lens: a call that can only end early by being killed."""
+    script = tmp_path / "bin" / "claude"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys, time\n"
+        f"results = {results!r}\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "lens = prompt.split('lens ')[1].split('.')[0]\n"
+        f"with open({str(starts)!r}, 'a') as log:\n"
+        "    log.write(f'{lens} {os.getpid()}\\n')\n"
+        "if lens != 'correctness':\n"
+        "    time.sleep(120)\n"
+        "print(json.dumps(results[lens]))\n", encoding="utf-8")
+    script.chmod(0o755)
+    return str(script)
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_a_terminated_round_kills_its_running_reviewers_and_retries_none(tmp_path):
+    from tests.conftest import committed_sample
+
+    repo = committed_sample(tmp_path)
+    starts, out = tmp_path / "starts.log", tmp_path / "kept.json"
+    claude = sleeping_stand_in(tmp_path, real_results(), starts)
+    driver = tmp_path / "driver.py"
+    driver.write_text(STOP_DRIVER, encoding="utf-8")
+    parent = tmp_path / "sandboxes"
+    parent.mkdir()
+    process = subprocess.Popen([sys.executable, str(driver), str(repo), str(parent), claude,
+                                str(out)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 60
+        while not (starts.exists() and len(starts.read_text().splitlines()) == 4):
+            assert time.monotonic() < deadline, "the four reviewers never started"
+            assert process.poll() is None, "the driver ended before the reviewers started"
+            time.sleep(0.1)
+        time.sleep(1)  # correctness has answered; the other three sleep
+
+        signalled = time.monotonic()
+        process.send_signal(signal.SIGTERM)
+        process.wait(timeout=30)  # waited out, the sleepers would take 120 s
+        elapsed = time.monotonic() - signalled
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        lines = [line.split() for line in starts.read_text().splitlines()] \
+            if starts.exists() else []
+        sleepers = [int(pid) for lens, pid in lines if lens != "correctness"]
+        deadline = time.monotonic() + 10
+        while any(_alive(pid) for pid in sleepers) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        left = [pid for pid in sleepers if _alive(pid)]
+        for pid in left:  # a regression must not leave them running for 120 s
+            os.kill(pid, signal.SIGKILL)
+
+    assert elapsed < 15, elapsed
+    assert sorted(lens for lens, _ in lines) == sorted(lenses.LENS_NAMES)  # no retry started
+    assert left == []  # killed, not left running
+    kept = json.loads(out.read_text(encoding="utf-8"))
+    assert kept["correctness"][0]["failure"] is None
+    assert "R5-FINDINGS" in kept["correctness"][0]["report_text"]
+    for name in ("edge_cases", "provenance", "clarity"):
+        [attempt] = kept[name]  # the killed call, and no retry
+        assert attempt["failure"] == f"exit {-signal.SIGKILL}"
+
+
 # ---- a call that raises, and the token totals
 
 class Raises(Seam):
@@ -523,6 +678,39 @@ def test_a_call_that_never_started_does_not_make_the_totals_none():
     assert result.round["lenses"]["clarity"]["tokens_in"] == 1200
     assert result.usage["input_tokens"] == 4 * 1200
     assert result.cost_usd == pytest.approx(4 * 0.02)
+
+
+def test_an_absent_or_null_cache_count_is_zero_as_the_sweep_reads_it():
+    plan = clean_plan()
+    plan["clarity"] = [good("clarity", usage={"input_tokens": 1000, "output_tokens": 200})]
+    plan["provenance"] = [good("provenance", usage={
+        "input_tokens": 10, "output_tokens": 2, "cache_creation_input_tokens": None,
+        "cache_read_input_tokens": 7})]
+
+    result = run(Seam(plan))
+
+    assert (result.round["lenses"]["clarity"]["tokens_in"],
+            result.round["lenses"]["clarity"]["tokens_out"]) == (1000, 200)
+    assert result.round["lenses"]["provenance"]["tokens_in"] == 17
+    assert result.usage == {"input_tokens": 1000 + 10 + 2 * 1200,
+                            "output_tokens": 200 + 2 + 2 * 340,
+                            "cache_creation_input_tokens": 0, "cache_read_input_tokens": 7}
+
+
+@pytest.mark.parametrize("usage", [
+    {"output_tokens": 200},
+    {"input_tokens": "many", "output_tokens": 200},
+    {"input_tokens": 1000, "output_tokens": 200, "cache_read_input_tokens": -2},
+    {"input_tokens": 1000, "output_tokens": 200, "cache_creation_input_tokens": "x"},
+], ids=["input-missing", "input-unusable", "cache-negative", "cache-not-a-number"])
+def test_a_missing_input_or_output_or_an_unusable_cache_count_is_still_unreported(usage):
+    plan = clean_plan()
+    plan["clarity"] = [good("clarity", usage=usage)]
+
+    result = run(Seam(plan))
+
+    assert result.round["lenses"]["clarity"]["tokens_in"] is None
+    assert None in result.usage.values()
 
 
 def test_a_small_share_never_reads_as_zero_dollars():

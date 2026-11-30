@@ -56,20 +56,24 @@ rounds and the loop are the gate job's.
 from __future__ import annotations
 
 import ast
+import contextlib
 import datetime
 import math
+import os
 import re
+import signal
+import threading
 import time
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from curamoir import fix_step, plugin_files
 from curamoir.gate import findings, record
 from curamoir.gate.findings import fingerprint
-from curamoir.git_guard import GitGuardError, git, verify_git_state
+from curamoir.git_guard import GitGuardError, git, tree_changes, verify_git_state
 from curamoir.lint import DEFAULT_TIMEOUT, LintError, run_rules
 from curamoir.principles import PrincipleError, parse_principles
 from curamoir.rules import ALWAYS_EXCLUDED, ROOT_EXCLUDED, RuleError, parse_rule
@@ -889,10 +893,32 @@ def _attempt(call, dispatch, lens_name, floor, blocking):
              "failure": reason}, parsed, run)
 
 
+#: The prompt-cache counts, which a call that used no cache may leave out.
+_CACHE_FIELDS = ("cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def _usage(run):
+    """A call's token counts by the sweep's rule (sweep_job._counts): an
+    absent or null cache count is 0, as the API omits or nulls it for a
+    call that used no cache; any other field is there only when the
+    payload reported it as a usable number (ReviewStepRun.usage). So a
+    missing or unusable input_tokens or output_tokens, and a cache count
+    that is present but unusable, stay unreported."""
+    usage = run.usage()
+    payload = run.payload()
+    reported = payload.get("usage") if payload else None
+    if isinstance(reported, dict):
+        for name in _CACHE_FIELDS:
+            if reported.get(name) is None:
+                usage[name] = 0
+    return usage
+
+
 def _total(runs, names):
     """The sum of the token counts `names` over the calls that started, or
     None (unreported) when any of those calls reported no usable count for
-    one of them, or none started.
+    one of them (_usage: an absent cache count is 0, not unreported), or
+    none started.
 
     WHY None rather than a partial sum or 0: the same rule as the round's
     cost_usd. A total that silently leaves out a call that reported nothing
@@ -903,11 +929,56 @@ def _total(runs, names):
         return None
     total = 0
     for run in started:
-        usage = run.usage()
+        usage = _usage(run)
         if any(n not in usage for n in names):
             return None
         total += sum(usage[n] for n in names)
     return total
+
+
+class _Calls:
+    """The reviewer calls running now, by worker thread, so that a stopped
+    round can kill them (run_round1, "Stopping").
+
+    `started` is run_in_group's `on_start` hook: it runs in the worker's
+    thread with the `claude` process. `done` forgets the thread's process
+    once its call has returned. `stop` marks the round stopped and kills
+    every registered process group; a process that registers after it is
+    killed at once, so a call racing the stop cannot slip through."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._running = {}
+        self._stopped = threading.Event()
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped.is_set()
+
+    def started(self, process):
+        with self._lock:
+            self._running[threading.get_ident()] = process
+            if self._stopped.is_set():
+                _kill_group(process)
+
+    def done(self):
+        with self._lock:
+            self._running.pop(threading.get_ident(), None)
+
+    def stop(self):
+        with self._lock:
+            self._stopped.set()
+            for process in self._running.values():
+                _kill_group(process)
+
+
+def _kill_group(process):
+    # Only a process not yet reaped: once reaped, its id could name a
+    # group that is no longer ours. Gone already (ProcessLookupError) or
+    # not ours (PermissionError): nothing of ours to kill.
+    if process.returncode is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
 
 
 def _lens_entry_of(dispatch, attempts, parsed, runs):
@@ -932,23 +1003,51 @@ def _lens_entry_of(dispatch, attempts, parsed, runs):
 
 def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_step, runner,
                timeout, max_turns, blocking=findings.BLOCKING_LENSES, floor=findings.DEFAULT_FLOOR,
-               claude=None) -> Round1:
+               claude=None, kept=None) -> Round1:
     """Dispatch every lens at once on the one HEAD (R5-R2), retry a lens
     once if its call or its report fails and record it UNAVAILABLE on a
     second failure (R5-R9), merge the open sets deterministically (R5-R3)
     and build the round for the record. `run_review` is the tests' seam.
 
-    A reviewer is read-only; if the checkout changed under it, the findings
-    stand and `checkout_changed` says what."""
+    A reviewer is read-only. After the round, each call's sandbox snapshot
+    (taken before that call started) is compared with the sandbox: git's
+    own files, `.gitattributes` and any nested `.git` (verify_git_state),
+    and every other work-tree path, ignored ones included, but for
+    REVIEW_DIFF_PATH (tree_changes). If anything changed, the findings
+    stand and `checkout_changed` names what (the first call that saw a
+    change; the reviewers share one clone, so which reviewer made it is
+    not known). Nothing outside the clone is checked.
+
+    Stopping. Any BaseException reaching this thread (Terminated from
+    termination.TerminationSignals, KeyboardInterrupt, or one a call
+    raised) stops the round, as gate/mutations._run_all stops its run:
+    every running call's process group is killed (SIGKILL), through the
+    `on_start` hook each call hands run_review (git_guard.run_in_group
+    calls it with the `claude` process), no call or retry starts after
+    it, the pool is shut down with its queued work cancelled, and the
+    exception is re-raised once the workers have returned. A killed call
+    returns as a non-zero exit, so its worker ends at once. `kept`, when
+    given, is a dict that receives each lens's attempts as they finish
+    (lens name -> list, as Round1.raw), so a caller can still write the
+    finished attempts' raw output when the round is stopped."""
     started, clock = _now(), time.monotonic()
+    calls = _Calls()
+    kept = {} if kept is None else kept
 
     def call(dispatch):
-        return run_review(sandbox, dispatch.prompt, dispatch.model, timeout=timeout,
-                          max_turns=max_turns, runner=runner, claude=claude)
+        try:
+            return run_review(sandbox, dispatch.prompt, dispatch.model, timeout=timeout,
+                              max_turns=max_turns, runner=runner, claude=claude,
+                              on_start=calls.started)
+        finally:
+            calls.done()
 
     def review(dispatch):
         name, attempts, runs, parsed = dispatch.lens.name, [], [], None
+        kept[name] = attempts
         for _ in range(2):  # the first call, and one retry at the same HEAD
+            if calls.stopped:
+                break
             attempt, parsed, run = _attempt(call, dispatch, name, floor, blocking)
             attempts.append(attempt)
             runs.append(run)
@@ -956,8 +1055,19 @@ def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_s
                 break
         return name, attempts, runs, parsed
 
-    with ThreadPoolExecutor(max_workers=max(1, len(dispatches))) as pool:
-        results = list(pool.map(review, dispatches))
+    pool = ThreadPoolExecutor(max_workers=max(1, len(dispatches)))
+    try:
+        futures = [pool.submit(review, dispatch) for dispatch in dispatches]
+        # As each finishes, not in order: a call that raised a BaseException
+        # stops the round at once, not when the lenses before it are done.
+        for future in as_completed(futures):
+            future.result()
+        results = [future.result() for future in futures]
+    except BaseException:
+        calls.stop()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
     wall = time.monotonic() - clock
 
     lenses, raw, reasons, runs_all, open_sets = {}, {}, {}, [], {}
@@ -972,12 +1082,17 @@ def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_s
 
     changed = ""
     for run in runs_all:
-        if run is None:
+        if run is None or run.run.git_state is None:
             continue
         state = run.run.git_state
-        moved = verify_git_state(state) if state is not None else ()
-        if moved:
-            changed = "; ".join(f"{c.label} {c.change}" for c in moved)
+        moved = verify_git_state(state)
+        parts = [f"{c.label} {c.change}" for c in moved]
+        named = {c.label for c in moved} | {REVIEW_DIFF_PATH}
+        files = [p for p in tree_changes(state) if p not in named]
+        if files:
+            parts.append("work-tree path(s) added, removed or changed: " + ", ".join(files))
+        if parts:
+            changed = "; ".join(parts)
             break
 
     merged = findings.merge_round(open_sets, blocking)

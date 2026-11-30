@@ -181,7 +181,7 @@ _OUTPUT_POLL_SECONDS = 0.1
 
 
 def run_in_group(argv, *, cwd, env, timeout, stdin=subprocess.DEVNULL, tail_bytes=None,
-                 max_output_bytes=None):
+                 max_output_bytes=None, on_start=None):
     """Run `argv` in a new session and return a CompletedProcess with bytes
     output. At `timeout` seconds, kill its whole process group and raise
     subprocess.TimeoutExpired. WHY a group: killing only the child leaves a
@@ -201,13 +201,22 @@ def run_in_group(argv, *, cwd, env, timeout, stdin=subprocess.DEVNULL, tail_byte
     size is checked every _OUTPUT_POLL_SECONDS and past it the group is
     killed and OutputCapExceeded raised. A descendant that left the group
     and still holds the unlinked files open can grow them after that; its
-    writes are no longer read, and the space is freed when it exits."""
+    writes are no longer read, and the space is freed when it exits.
+
+    `on_start`, when given, is called with the Popen as soon as it has
+    started, in the calling thread, before the wait. WHY: a caller running
+    this in a worker thread (gate/rounds.run_round1) can then kill the
+    group from another thread (os.killpg(process.pid, SIGKILL)) when its
+    run is stopped; the wait here then returns as for any other exit. If
+    `on_start` raises, the group is killed and the error propagates."""
     if tail_bytes is not None:
         return _run_in_group_to_files(argv, cwd, env, timeout, stdin, tail_bytes,
-                                      max_output_bytes)
+                                      max_output_bytes, on_start)
     process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, start_new_session=True)
     try:
+        if on_start is not None:
+            on_start(process)
         out, err = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_group(process)
@@ -222,12 +231,15 @@ def run_in_group(argv, *, cwd, env, timeout, stdin=subprocess.DEVNULL, tail_byte
     return subprocess.CompletedProcess(argv, process.returncode, out, err)
 
 
-def _run_in_group_to_files(argv, cwd, env, timeout, stdin, tail_bytes, max_output_bytes):
+def _run_in_group_to_files(argv, cwd, env, timeout, stdin, tail_bytes, max_output_bytes,
+                           on_start=None):
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin, stdout=out,
                                    stderr=err, start_new_session=True)
         deadline = float("inf") if timeout is None else time.monotonic() + timeout
         try:
+            if on_start is not None:
+                on_start(process)
             while True:
                 left = deadline - time.monotonic()
                 if left <= 0:

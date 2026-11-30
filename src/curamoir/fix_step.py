@@ -1257,7 +1257,7 @@ def usable_number(value):
 
 def run_fix_step(sandbox, prompt, model=None, timeout=DEFAULT_TIMEOUT,
                  max_turns=DEFAULT_MAX_TURNS, claude="claude", tools=FIX_TOOLS,
-                 before_call=None, *, runner=LOCAL_RUNNER, test_command=None):
+                 before_call=None, *, runner=LOCAL_RUNNER, test_command=None, on_start=None):
     """Run the fix step in `sandbox` (a git_guard.Sandbox) and return a
     FixStepRun: seam B's contract (module docstring, "The run_fix_step
     contract"). `model` defaults to `models.cheap` in the sandbox's config,
@@ -1294,7 +1294,12 @@ def run_fix_step(sandbox, prompt, model=None, timeout=DEFAULT_TIMEOUT,
     snapshot, the two checks above) and immediately before the `claude`
     process is started: the point after which the call may have spent
     money. The sweep notes the call's provisional cost there (fix_scope,
-    "The line's cost")."""
+    "The line's cost").
+
+    `on_start` is git_guard.run_in_group's: called with the `claude`
+    process once it has started, so a caller in another thread can kill
+    its process group (gate/rounds.run_round1 on termination). A call so
+    killed returns as any other non-zero exit."""
     require_sandbox(sandbox)
     path = str(sandbox.path)
     if model is None:
@@ -1326,7 +1331,8 @@ def run_fix_step(sandbox, prompt, model=None, timeout=DEFAULT_TIMEOUT,
     if before_call is not None:
         before_call()
     try:
-        result = run_in_group(argv, cwd=path, env=environment, timeout=timeout)
+        result = run_in_group(argv, cwd=path, env=environment, timeout=timeout,
+                              on_start=on_start)
     except subprocess.TimeoutExpired as expired:
         return FixStepRun(tuple(argv), None, _text(expired.output), _text(expired.stderr),
                           timed_out=True, git_state=git_state)
@@ -1412,20 +1418,25 @@ class ReviewStepRun:
 
 
 def run_review_step(sandbox, prompt, model, *, timeout=REVIEW_TIMEOUT,
-                    max_turns=REVIEW_MAX_TURNS, runner=LOCAL_RUNNER, claude=None):
+                    max_turns=REVIEW_MAX_TURNS, runner=LOCAL_RUNNER, claude=None,
+                    on_start=None):
     """Seam B's review sibling (R5-R51): one reviewer's `claude -p` in
     `sandbox`, a clone of HEAD, through run_fix_step. `model` is required:
     the caller maps the lens's tier to models.deep or models.cheap. The
     toolset is REVIEW_TOOLS on both runner kinds, so the agent has no shell
     and needs no OS sandbox (the cm-xq9 rule holds). run_fix_step
-    snapshots the sandbox's git state; the caller checks it afterwards with
-    git_guard.verify_git_state(run.run.git_state) to show the review left
-    the checkout as it was. `claude` is the tests' stand-in; None leaves
-    run_fix_step's own default, so this module's only binary name stays
-    there (cm-c60)."""
+    snapshots the sandbox (`run.run.git_state`, taken before the agent
+    starts); the caller compares the sandbox with it afterwards:
+    git_guard.verify_git_state for git's own files, `.gitattributes` and
+    any nested `.git`, and git_guard.tree_changes for every other
+    work-tree path, ignored ones included (the work tree only: nothing
+    outside the sandbox is checked). `claude` is the tests' stand-in; None
+    leaves run_fix_step's own default, so this module's only binary name
+    stays there (cm-c60). `on_start` is run_fix_step's: the caller's
+    handle on the running process, to kill its group when stopped."""
     started = time.monotonic()
     run = run_fix_step(sandbox, prompt, model=model, timeout=timeout, max_turns=max_turns,
-                       tools=REVIEW_TOOLS, runner=runner,
+                       tools=REVIEW_TOOLS, runner=runner, on_start=on_start,
                        **({"claude": claude} if claude is not None else {}))
     return ReviewStepRun(run, time.monotonic() - started)
 

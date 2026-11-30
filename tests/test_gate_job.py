@@ -24,11 +24,13 @@ import json
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from curamoir import gate_job, green_gate, os_sandbox, runner
+from curamoir import fix_step, gate_job, green_gate, os_sandbox, runner
 from curamoir.cli import main
 from curamoir.gate import record, rounds, worktrees
 from curamoir.ledger import repo_ledger
@@ -113,13 +115,16 @@ def finding(lens):
             "verification_level": "walked"}
 
 
-def payloads(no_usage=()):
+def payloads(no_usage=(), no_cache=()):
     found = {}
     for lens in ("correctness", "edge_cases", "provenance", "clarity"):
         items = [finding(lens)] if lens == "correctness" else []
         payload = claude_payloads.success(f"Read it.\n\nR5-FINDINGS: {json.dumps(items)}\n")
         if lens in no_usage:
             del payload["usage"]
+        if lens in no_cache:
+            del payload["usage"]["cache_creation_input_tokens"]
+            del payload["usage"]["cache_read_input_tokens"]
         found[lens] = payload
     return found
 
@@ -382,6 +387,22 @@ def test_a_reviewer_that_reported_no_usage_makes_the_counts_unrecorded(
 
 
 @needs_ast_grep
+def test_a_reviewer_whose_usage_omits_the_cache_counts_is_recorded_as_the_sweep_records_it(
+        repo, capsys, reviewers, sandbox):
+    reviewers.install(payloads(no_cache=("clarity", "provenance")))
+
+    code, line, _ = gate(repo, capsys)
+
+    assert code == runner.EXIT_SUCCESS
+    assert line["round1"]["tokens"] == {"input_tokens": 4800, "output_tokens": 1360,
+                                        "cache_creation_input_tokens": 0,
+                                        "cache_read_input_tokens": 0}
+    (ledger,) = gate_lines(repo)
+    assert (ledger["input_tokens"], ledger["output_tokens"]) == (4800, 1360)
+    assert "cache_creation_input_tokens" not in ledger
+
+
+@needs_ast_grep
 def test_a_skip_the_config_accepts_is_minor_and_the_gate_goes_on_to_round_1(
         repo, capsys, reviewers, sandbox):
     reason = "no network in the sandbox"
@@ -524,6 +545,40 @@ def test_the_months_remainder_bounds_round_1_when_it_is_below_the_per_run_ceilin
     assert "over the $0.10 remaining" in line["reason"]
     assert calls(reviewers) == []
     assert_no_run_directory(repo)
+
+
+@needs_ast_grep
+def test_a_stopped_round_1_keeps_the_raw_output_of_the_attempts_that_finished(
+        repo, capsys, reviewers, sandbox, monkeypatch):
+    real = rounds.run_round1
+    answered = threading.Event()
+
+    def interrupting(*args, **options):
+        def review(sandbox_, prompt, model, **call):
+            if "lens clarity" in prompt:
+                answered.wait(30)
+                time.sleep(0.5)  # correctness's attempt is kept by now
+                raise KeyboardInterrupt
+            if "lens correctness" not in prompt:
+                # Past the stop: the call that starts now is killed at once
+                # (rounds._Calls.started), and no retry follows it.
+                time.sleep(1.5)
+            run = fix_step.run_review_step(sandbox_, prompt, model, **call)
+            answered.set()
+            return run
+        return real(*args, run_review=review, **options)
+
+    monkeypatch.setattr(rounds, "run_round1", interrupting)
+
+    with pytest.raises(KeyboardInterrupt):
+        main(["run", "gate", "--repo", str(repo), "--bead", BEAD, "--base", "HEAD~1",
+              "--head", "HEAD"])
+
+    raw = repo / ".curamoir" / "state" / "r5" / BEAD / "round-2"
+    assert sorted(p.name for p in raw.iterdir()) == [
+        "correctness-1.payload.json", "correctness-1.report.md"]
+    assert "R5-FINDINGS" in (raw / "correctness-1.report.md").read_text(encoding="utf-8")
+    assert [c["lens"] for c in calls(reviewers)] == ["correctness"]
 
 
 @needs_ast_grep

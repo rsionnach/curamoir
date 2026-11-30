@@ -357,9 +357,17 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
             _fail(run, state, f"{over}; and the BUDGET verdict could not be recorded: {error}")
         _refuse(run, state, Reason.BUDGET, over, kind="BUDGET")
     review_options = config["gate"]["review"]
-    result = rounds.run_round1(review, dispatches, head=head, n=REVIEW_ROUND,
-                               runner=run.runner, timeout=review_options["timeout_seconds"],
-                               max_turns=review_options["max_turns"], claude=CLAUDE)
+    kept = {}
+    try:
+        result = rounds.run_round1(review, dispatches, head=head, n=REVIEW_ROUND,
+                                   runner=run.runner, timeout=review_options["timeout_seconds"],
+                                   max_turns=review_options["max_turns"], claude=CLAUDE,
+                                   kept=kept)
+    except BaseException:
+        # Stopped (Terminated, ^C): the round killed its running calls; the
+        # attempts that finished were paid for, so their output is kept.
+        _write_raw(settings["path"].parent, kept, notice)
+        raise
     fields = ledger_fields(result, config["models"]["deep"])
     settings["ledger"] = fields
     state["round1"] = _round1_state(result, estimate)
@@ -384,9 +392,12 @@ def ledger_fields(result, model) -> dict:
     """The job line's cost fields for a round 1 (module docstring, "The
     ledger line"): the counts summed, or both UNRECORDED when any is
     unknown, the cache counts only when above 0, and cost_usd only when
-    every call reported one. When no reviewer call started (each one
-    raised: no payload anywhere and nothing spent), no field at all, as the
-    sweep writes none for a run with no call."""
+    every call reported one. A count is unknown by sweep_job._counts's
+    rule (rounds._total): a call's missing or unusable input_tokens or
+    output_tokens, or a cache count it gives that is not usable; a cache
+    count it leaves out (or nulls) is 0. When no reviewer call started
+    (each one raised: no payload anywhere and nothing spent), no field at
+    all, as the sweep writes none for a run with no call."""
     attempts = [attempt for tried in result.raw.values() for attempt in tried]
     if result.cost_usd == 0 and all(attempt.get("payload") is None for attempt in attempts):
         return {}
