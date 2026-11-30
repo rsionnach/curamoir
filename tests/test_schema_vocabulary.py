@@ -115,7 +115,8 @@ def test_the_gate_defaults_round_trip():
 
     gate = load_config(DEFAULTS)["gate"]
 
-    assert gate["round0"] == {"steps": {}, "suite": "", "timeout_seconds": 1800}
+    assert gate["round0"] == {"steps": {}, "suite": "", "timeout_seconds": 1800,
+                              "accepted_skips": []}
     assert gate["test_paths"] == ["tests"] and gate["test_excludes"] == []
     assert {lens: tier["review"] for lens, tier in gate["tiers"].items()} == {
         "correctness": "deep", "edge_cases": "deep", "provenance": "deep", "clarity": "cheap"}
@@ -133,6 +134,15 @@ def test_a_configured_gate_block_is_accepted_and_keeps_the_other_defaults():
     assert gate["round0"]["timeout_seconds"] == 1800
     assert gate["tiers"]["clarity"]["review"] == "deep"
     assert gate["tiers"]["correctness"]["review"] == "deep"
+
+
+def test_accepted_skips_is_a_list_of_strings():
+    reasons = ["uv is not installed, so the wheel cannot be built and installed"]
+    gate = load_config({"gate": {"round0": {"accepted_skips": reasons}}})["gate"]
+    assert gate["round0"]["accepted_skips"] == reasons
+
+    with pytest.raises(ConfigError, match="accepted_skips"):
+        load_config({"gate": {"round0": {"accepted_skips": "one reason"}}})
 
 
 @pytest.mark.parametrize("given, key", [
