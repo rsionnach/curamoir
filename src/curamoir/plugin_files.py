@@ -73,6 +73,10 @@ TEMPLATES = ROOT / "templates"
 #: guard rules among them (gate/rounds.py).
 PYTHON_EXAMPLES = ROOT / "examples" / "python"
 
+#: The per-lens prompt files the R5 gate's round-1 reviewers are given
+#: (gate/lenses.py).
+LENSES = ROOT / "lenses"
+
 #: The launcher scripts, in the checkout only: None when installed, since
 #: a wheel carries none (doctor does not probe the hooks there).
 SCRIPTS = None if INSTALLED else ROOT / "scripts"

@@ -225,6 +225,7 @@ def test_curamoir_is_imported_from_the_venv_and_reads_its_packaged_files(install
         " 'root': str(p.ROOT), 'hooks': p.HOOKS_JSON.is_file(),"
         " 'templates': sorted(x.name for x in p.TEMPLATES.iterdir()),"
         " 'examples': sorted(x.name for x in p.PYTHON_EXAMPLES.iterdir()),"
+        " 'lenses': {x.name: x.read_bytes().hex() for x in p.LENSES.iterdir()},"
         " 'lint': str(s.LINT), 'plugin_root': str(f.PLUGIN_ROOT)}))"))
 
     assert Path(seen["file"]).resolve().is_relative_to(venv)
@@ -235,6 +236,9 @@ def test_curamoir_is_imported_from_the_venv_and_reads_its_packaged_files(install
     assert seen["templates"] == sorted(p.name for p in (ROOT / "templates").iterdir())
     # The test guard rules round 0 runs (cm-8ap.15) are in the wheel.
     assert seen["examples"] == sorted(p.name for p in (ROOT / "examples" / "python").iterdir())
+    # The round-1 lens files (cm-8ap.29) are in the wheel, byte for byte.
+    assert seen["lenses"] == {p.name: p.read_bytes().hex() for p in (ROOT / "lenses").iterdir()}
+    assert len(seen["lenses"]) == 4
     assert Path(seen["lint"]).resolve() == (bin_directory / "curamoir-lint").resolve()
 
 
