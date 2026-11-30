@@ -12,7 +12,8 @@ that gates anything (Rob's D4, 2026-11-30).
 
 **Output** (Rob's D4). Exactly one JSON object on stdout for every outcome,
 refusals and failures included (``state_line``); the run's sentence on
-stderr. ``verdict`` is always null. ``state`` is REVIEWED (exit 0, round 0
+stderr. An outcome decided before the body runs (an option error, no
+``.curamoir/``, a guard's refusal) gets ``fallback_line`` from the runner. ``verdict`` is always null. ``state`` is REVIEWED (exit 0, round 0
 passed and round 1 ran, UNAVAILABLE lenses included), PREFLIGHT_FAILED or
 FAILED (exit 1), BUDGET or REFUSED (exit 3). The record's own BUDGET and
 PREFLIGHT_FAILED verdicts are the record's ending states, not a CLEAN.
@@ -113,6 +114,16 @@ def run_gate_job(repo, run, *, bead, base, head, branch=None, brief=None, emit, 
 
 def state_line(state) -> str:
     return json.dumps(state, sort_keys=True)
+
+
+def fallback_line(state, sentence) -> str:
+    """The state line for an outcome decided before the body ran (an option
+    error, no .curamoir/, a guard's refusal: runner.Job.fallback_line), so
+    every run of the job prints exactly one: `state` and the runner's
+    sentence as the reason, everything else null."""
+    return state_line({"job": "gate", "bead": None, "base": None, "head": None,
+                       "state": state, "verdict": None, "record": None, "round0": None,
+                       "round1": None, "reason": sentence})
 
 
 def _refuse(run, state, reason, sentence, kind="REFUSED"):

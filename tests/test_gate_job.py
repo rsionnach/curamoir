@@ -207,11 +207,81 @@ def status(repo):
 
 # --- options -----------------------------------------------------------------------
 
-def test_the_gate_needs_bead_base_and_head(repo, capsys):
+def fallback(out):
+    """The one line on stdout when the body never ran: everything null but
+    the job, the state and the reason."""
+    (line,) = [json.loads(text) for text in out.splitlines()]
+    assert {key: value for key, value in line.items() if key not in ("state", "reason")} == {
+        "job": "gate", "bead": None, "base": None, "head": None, "verdict": None,
+        "record": None, "round0": None, "round1": None}
+    return line
+
+
+def test_the_gate_needs_bead_base_and_head_and_still_prints_its_state_line(repo, capsys):
     code = main(["run", "gate", "--repo", str(repo), "--base", "HEAD", "--head", "HEAD"])
     out, err = capsys.readouterr()
-    assert (code, out) == (runner.EXIT_NOT_A_JOB, "")
-    assert "needs --bead" in err
+    assert code == runner.EXIT_NOT_A_JOB and "needs --bead" in err
+    line = fallback(out)
+    assert line["state"] == "REFUSED" and "needs --bead" in line["reason"]
+
+
+def test_no_curamoir_directory_still_prints_the_state_line(tmp_path, capsys):
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    code = main(["run", "gate", "--repo", str(bare), "--bead", BEAD, "--base", "HEAD",
+                 "--head", "HEAD"])
+    out, _ = capsys.readouterr()
+    assert code == runner.EXIT_UNUSABLE_ROOT
+    line = fallback(out)
+    assert line["state"] == "REFUSED" and "no .curamoir/" in line["reason"]
+
+
+def test_a_guard_refusal_before_the_body_still_prints_the_state_line(repo, capsys, reviewers,
+                                                                    sandbox):
+    (repo / ".curamoir" / "PAUSE").write_text("", encoding="utf-8")
+
+    code, out, err = _raw(repo, capsys)
+
+    assert code == runner.EXIT_REFUSED and "refused (paused)" in err
+    line = fallback(out)
+    assert line["state"] == "REFUSED" and "paused" in line["reason"]
+    assert sandbox.self_tests == [] and calls(reviewers) == []
+
+
+def test_a_crash_before_the_body_prints_a_failed_state_line(repo, capsys, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("the guard layer broke")
+
+    monkeypatch.setattr(runner, "run_guarded", broken)
+
+    code, out, _ = _raw(repo, capsys)
+
+    assert code == runner.EXIT_FAILURE
+    line = fallback(out)
+    assert line["state"] == "FAILED" and "the guard layer broke" in line["reason"]
+
+
+def test_a_crash_in_the_body_prints_one_failed_state_line_and_exits_1(repo, capsys,
+                                                                       monkeypatch):
+    def broken(repo):
+        raise RuntimeError("config exploded")
+
+    monkeypatch.setattr(gate_job, "strict_config", broken)
+
+    code, out, err = _raw(repo, capsys)
+
+    assert code == runner.EXIT_FAILURE and "config exploded" in err
+    (line,) = [json.loads(text) for text in out.splitlines()]
+    assert line["state"] == "FAILED" and line["bead"] == BEAD
+    assert line["reason"] == "RuntimeError: config exploded"
+    assert gate_lines(repo)[0]["outcome"] == "failure"
+
+
+def _raw(repo, capsys):
+    code = main(["run", "gate", "--repo", str(repo), "--bead", BEAD, "--base", "HEAD~1",
+                 "--head", "HEAD"])
+    out, err = capsys.readouterr()
+    return code, out, err
 
 
 def test_branch_and_brief_are_the_gates_alone(repo, capsys):
