@@ -202,7 +202,7 @@ def test_check_budget_refuses_an_over_budget_round_naming_both_figures_and_each_
     assert refusal is not None
     assert f"${estimate.total_usd:.2f}" in refusal and "$1.00" in refusal
     for name, usd in estimate.per_lens.items():
-        assert f"{name} ${usd:.2f}" in refusal
+        assert f"{name} ${usd:.4f}" in refusal
     assert check_budget(estimate, estimate.total_usd) is None
     assert check_budget(estimate, 100.0) is None
 
@@ -305,7 +305,7 @@ def test_a_good_second_attempt_makes_the_lens_ok_and_sums_both_attempts():
     assert result.unavailable == ()
     assert [a["failure"] for a in result.raw["provenance"]] == ["exit 1", None]
     assert entry["duration_s"] == pytest.approx(0.1 + 2.31)
-    assert entry["tokens_in"] == 1200  # the failed attempt reported none
+    assert entry["tokens_in"] is None  # one started call reported none: not a partial sum
     assert result.cost_usd is None  # a call that ran reported no cost: not a total
 
 
@@ -345,7 +345,7 @@ def test_the_merge_is_reproducible_from_the_raw_output_alone():
         "correctness": [good("correctness", finding("correctness"),
                              finding("correctness", "MINOR", "a naming slip", "src/b.py", 9, 9))],
         "edge_cases": [broken(), good("edge_cases", finding("edge_cases", claim="the loop skips the last item"))],
-        "provenance": [good("provenance")],
+        "provenance": [broken(), malformed("provenance")],  # stays UNAVAILABLE
         "clarity": [good("clarity", finding("clarity", "IMPORTANT", "an unclear name", "src/c.py", 1, 2))],
     }
 
@@ -432,3 +432,102 @@ def test_a_reviewer_that_changes_the_checkout_is_recorded_and_the_findings_stand
 
     assert ".gitattributes" in result.checkout_changed
     assert len(result.round["merge"]["fix_list"]) == 1 and result.unavailable == ()
+
+
+# ---- a call that raises, and the token totals
+
+class Raises(Seam):
+    """A seam where `lens` raises on the attempts numbered in `on` (0-based)."""
+
+    def __init__(self, plan, lens, on, error=None):
+        super().__init__(plan)
+        self.lens, self.on = lens, on
+        self.error = ValueError("no usable hooks") if error is None else error
+
+    def __call__(self, sandbox, prompt, model, **options):
+        name = lens_of(prompt)
+        result = super().__call__(sandbox, prompt, model, **options)
+        if name == self.lens and self.count(name) - 1 in self.on:
+            raise self.error
+        return result
+
+
+def test_a_lens_whose_call_raises_is_retried_then_unavailable_and_the_others_survive():
+    plan = clean_plan()
+    plan["correctness"] = [good("correctness", finding("correctness"))]
+    seam = Raises(plan, "clarity", on={0, 1})
+
+    result = run(seam)
+
+    assert seam.count("clarity") == 2
+    assert result.unavailable == ("clarity",)
+    assert result.reasons["clarity"] == "raised ValueError: no usable hooks"
+    assert [a["failure"] for a in result.raw["clarity"]] == ["raised ValueError: no usable hooks"] * 2
+    assert all(a["report_text"] is None and a["payload"] is None for a in result.raw["clarity"])
+    assert result.round["lenses"]["clarity"]["status"] == "UNAVAILABLE"
+    assert result.round["lenses"]["clarity"]["tokens_in"] is None
+    for name in ("correctness", "edge_cases", "provenance"):
+        assert result.round["lenses"][name]["status"] == "ok"
+    assert len(result.round["merge"]["fix_list"]) == 1
+    assert result.cost_usd == pytest.approx(0.06)  # the raised calls spent nothing known
+
+
+def test_a_raise_on_the_retry_alone_keeps_the_first_attempts_raw_output():
+    plan = clean_plan()
+    plan["edge_cases"] = [broken("first")]
+    seam = Raises(plan, "edge_cases", on={1}, error=OSError("disk gone"))
+
+    result = run(seam)
+
+    first, second = result.raw["edge_cases"]
+    assert first["failure"] == "exit 1" and "boom first" in first["stderr_tail"]
+    assert second["failure"] == "raised OSError: disk gone"
+    assert result.unavailable == ("edge_cases",)
+
+
+def test_a_raise_on_the_first_attempt_is_retried_and_can_succeed():
+    seam = Raises(clean_plan(), "provenance", on={0})
+
+    result = run(seam)
+
+    assert result.unavailable == () and result.round["lenses"]["provenance"]["status"] == "ok"
+    assert [a["failure"] for a in result.raw["provenance"]] == [
+        "raised ValueError: no usable hooks", None]
+
+
+def test_a_keyboard_interrupt_is_not_swallowed():
+    with pytest.raises(KeyboardInterrupt):
+        run(Raises(clean_plan(), "clarity", on={0}, error=KeyboardInterrupt()))
+
+
+def test_token_totals_are_none_when_any_started_call_reported_none_never_a_partial_sum():
+    payload = claude_payloads.success(report("clarity"))
+    del payload["usage"]
+    plan = clean_plan()
+    plan["clarity"] = [ReviewStepRun(FixStepRun(("c",), 0, json.dumps(payload), ""), 1.0)]
+
+    result = run(Seam(plan))
+
+    assert result.usage == {"input_tokens": None, "output_tokens": None,
+                            "cache_creation_input_tokens": None, "cache_read_input_tokens": None}
+    assert result.round["lenses"]["correctness"]["tokens_in"] == 1200
+
+
+def test_a_call_that_never_started_does_not_make_the_totals_none():
+    never = ReviewStepRun(FixStepRun(("claude",), None, "", "no such file"), 0.0)
+    plan = clean_plan()
+    plan["clarity"] = [never, good("clarity")]
+
+    result = run(Seam(plan))
+
+    assert result.round["lenses"]["clarity"]["tokens_in"] == 1200
+    assert result.usage["input_tokens"] == 4 * 1200
+    assert result.cost_usd == pytest.approx(4 * 0.02)
+
+
+def test_a_small_share_never_reads_as_zero_dollars():
+    estimate = rounds.RoundEstimate({"clarity": 0.004, "correctness": 2.0}, 2.004)
+
+    refusal = check_budget(estimate, 1.0)
+
+    assert "clarity $0.0040" in refusal and "$0.00 " not in refusal

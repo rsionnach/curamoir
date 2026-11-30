@@ -734,7 +734,7 @@ class Round1:
     wall_clock_s: float
     sum_duration_s: float
     cost_usd: object
-    usage: dict
+    usage: dict  # each token field summed, None when any started call did not report it
     unavailable: tuple
     checkout_changed: str
     reasons: dict = field(default_factory=dict)
@@ -774,9 +774,11 @@ def write_review_diff(clone_path, base: str, head: str):
 
 def estimate_round1(dispatches, diff_bytes, prices, *, output_allowance_tokens=OUTPUT_ALLOWANCE,
                     chars_per_token=CHARS_PER_TOKEN) -> RoundEstimate:
-    """What round 1 will cost at most, per lens, priced before any dispatch
-    (E5-R24, assumption A5): each reviewer reads its prompt and the diff
-    (bytes over `chars_per_token`) and writes `output_allowance_tokens`.
+    """What round 1 will cost, per lens, priced before any dispatch (E5-R24,
+    assumption A5): each reviewer reads its prompt and the diff (bytes over
+    `chars_per_token`) and writes `output_allowance_tokens`. It prices ONE
+    attempt per lens: a retry (R5-R9) can add up to one more attempt's spend
+    per lens, which the pre-check does not count.
 
     This is an estimate and nothing more. It cannot stop a running round
     (max_turns and the timeout bound that), and it ignores the tokens of the
@@ -790,20 +792,36 @@ def estimate_round1(dispatches, diff_bytes, prices, *, output_allowance_tokens=O
     return RoundEstimate(per_lens, sum(per_lens.values()))
 
 
+def _share(usd):
+    """A share in dollars with enough places that a non-zero one never reads
+    $0.00."""
+    return "<$0.0001" if 0 < usd < 0.0001 else f"${usd:.4f}"
+
+
 def check_budget(estimate, remaining_usd):
     """A refusal sentence when the estimate is over what remains, else None.
     The caller runs this before run_round1, so a refused round dispatches
     nothing."""
     if estimate.total_usd <= remaining_usd:
         return None
-    shares = ", ".join(f"{name} ${usd:.2f}" for name, usd in estimate.per_lens.items())
+    shares = ", ".join(f"{name} {_share(usd)}" for name, usd in estimate.per_lens.items())
     return (f"round 1 is estimated at ${estimate.total_usd:.2f} ({shares}), over the "
             f"${remaining_usd:.2f} remaining; nothing was dispatched")
 
 
 def _attempt(call, dispatch, lens_name, floor, blocking):
-    """One call and its parse: (attempt dict, parsed report or None, run)."""
-    run = call(dispatch)
+    """One call and its parse: (attempt dict, parsed report or None, run).
+
+    A call that raises (a refused sandbox, unusable hooks) is a failed
+    attempt like any other, with run None: it takes the retry and then the
+    UNAVAILABLE path, so one lens's crash never loses the other lenses'
+    results (R5-R9). KeyboardInterrupt and SystemExit are not Exceptions and
+    still propagate."""
+    try:
+        run = call(dispatch)
+    except Exception as raised:
+        return ({"report_text": None, "payload": None, "stderr_tail": "",
+                 "failure": f"raised {type(raised).__name__}: {raised}"}, None, None)
     reason = run.failure()
     text = run.report_text()
     parsed = None
@@ -817,19 +835,35 @@ def _attempt(call, dispatch, lens_name, floor, blocking):
              "failure": reason}, parsed, run)
 
 
-def _summed(runs, names):
-    """The sum of the usable counts `names` over `runs`, None if none reported."""
-    values = [v for run in runs for n in names if (v := run.usage().get(n)) is not None]
-    return sum(values) if values else None
+def _total(runs, names):
+    """The sum of the token counts `names` over the calls that started, or
+    None (unreported) when any of those calls reported no usable count for
+    one of them, or none started.
+
+    WHY None rather than a partial sum or 0: the same rule as the round's
+    cost_usd. A total that silently leaves out a call that reported nothing
+    reads as complete, and a 0 reads as a free round. A call that never
+    started (or raised) spent nothing and does not make the total None."""
+    started = [r for r in runs if r is not None and r.run.started]
+    if not started:
+        return None
+    total = 0
+    for run in started:
+        usage = run.usage()
+        if any(n not in usage for n in names):
+            return None
+        total += sum(usage[n] for n in names)
+    return total
 
 
 def _lens_entry_of(dispatch, attempts, parsed, runs):
-    seconds = sum(r.duration_s() if r.duration_s() is not None else r.wall_clock_s for r in runs)
+    seconds = sum(r.duration_s() if r.duration_s() is not None else r.wall_clock_s
+                  for r in runs if r is not None)
     entry = {
         "model": dispatch.model, "tier": dispatch.tier, "mode": "review",
-        "tokens_in": _summed(runs, ("input_tokens", "cache_creation_input_tokens",
+        "tokens_in": _total(runs, ("input_tokens", "cache_creation_input_tokens",
                                     "cache_read_input_tokens")),
-        "tokens_out": _summed(runs, ("output_tokens",)),
+        "tokens_out": _total(runs, ("output_tokens",)),
         "duration_s": seconds, "status": "ok" if parsed else "UNAVAILABLE", "skip_rule": None,
         "findings": [], "closures": [], "closure_rejected": [], "unaccounted": [],
         "downgrades_refused": [], "prose_unfiled": [],
@@ -884,6 +918,8 @@ def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_s
 
     changed = ""
     for run in runs_all:
+        if run is None:
+            continue
         state = run.run.git_state
         moved = verify_git_state(state) if state is not None else ()
         if moved:
@@ -892,9 +928,9 @@ def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_s
 
     merged = findings.merge_round(open_sets, blocking)
     merge = {k: merged[k] for k in ("fix_list", "deferred", "deduped", "grouped")}
-    started_runs = [r for r in runs_all if r.run.started]
+    started_runs = [r for r in runs_all if r is not None and r.run.started]
     costs = [r.cost_usd() for r in started_runs]
-    usage = {name: sum(r.usage().get(name, 0) for r in runs_all) for name in fix_step._TOKEN_FIELDS}
+    usage = {name: _total(runs_all, (name,)) for name in fix_step._TOKEN_FIELDS}
     round_ = {"n": n, "kind": "review", "head": head, "started": started, "ended": _now(),
               "lenses": lenses, "merge": merge}
     return Round1(round=round_, raw=raw, wall_clock_s=wall,
