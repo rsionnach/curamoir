@@ -328,6 +328,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -1334,6 +1335,99 @@ def run_fix_step(sandbox, prompt, model=None, timeout=DEFAULT_TIMEOUT,
                           git_state=git_state)
     return FixStepRun(tuple(argv), result.returncode, _text(result.stdout),
                       _text(result.stderr), git_state=git_state)
+
+
+#: The review step's toolset (R5-R51): read-only, as tier1.SCAN_TOOLS. No
+#: Bash and no Edit, so no OS sandbox is needed for the agent (the cm-xq9
+#: rule: a shell-capable tool needs one).
+REVIEW_TOOLS = ("Read", "Grep", "Glob")
+
+#: The bounds on one reviewer's call, beside the budget pre-check (Rob,
+#: 2026-11-28): a round cannot run away on turns or on wall-clock time.
+REVIEW_MAX_TURNS = 40
+REVIEW_TIMEOUT = 1200
+
+_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
+                 "cache_read_input_tokens")
+
+
+@dataclass(frozen=True)
+class ReviewStepRun:
+    """One reviewer's call (run_review_step): the FixStepRun and how long it
+    took by the monotonic clock, with the payload fields the R5 gate's
+    report and ledger read. Every accessor treats a missing or malformed
+    field as "not reported" (None, or absent from `usage`), by the same
+    usable_number rule as the sweep's and the scan's spend."""
+
+    run: FixStepRun
+    wall_clock_s: float
+
+    def payload(self):
+        return self.run.payload()
+
+    def report_text(self):
+        """The reviewer's reply (the payload's `result`), or None if it is
+        not a string."""
+        payload = self.payload()
+        result = payload.get("result") if payload else None
+        return result if isinstance(result, str) else None
+
+    def cost_usd(self):
+        payload = self.payload()
+        cost = payload.get("total_cost_usd") if payload else None
+        return cost if usable_number(cost) else None
+
+    def usage(self):
+        """The token counts the payload reported usably, by field name."""
+        payload = self.payload()
+        usage = payload.get("usage") if payload else None
+        if not isinstance(usage, dict):
+            return {}
+        return {name: usage[name] for name in _TOKEN_FIELDS if usable_number(usage.get(name))}
+
+    def duration_s(self):
+        payload = self.payload()
+        millis = payload.get("duration_ms") if payload else None
+        return millis / 1000 if usable_number(millis) else None
+
+    def failure(self):
+        """None when the review gave a usable report: it started, exited 0,
+        printed a JSON payload that is not an error, with a string `result`.
+        Otherwise a short reason."""
+        run = self.run
+        if not run.started:
+            return "not started"
+        if run.timed_out:
+            return f"timed out after {self.wall_clock_s:.0f}s"
+        if run.exit_code != 0:
+            return f"exit {run.exit_code}"
+        payload = run.payload()
+        if payload is None:
+            return "no JSON payload"
+        if payload.get("is_error") not in (None, False):
+            return f"is_error: {payload.get('subtype')}"
+        if self.report_text() is None:
+            return "no result text"
+        return None
+
+
+def run_review_step(sandbox, prompt, model, *, timeout=REVIEW_TIMEOUT,
+                    max_turns=REVIEW_MAX_TURNS, runner=LOCAL_RUNNER, claude=None):
+    """Seam B's review sibling (R5-R51): one reviewer's `claude -p` in
+    `sandbox`, a clone of HEAD, through run_fix_step. `model` is required:
+    the caller maps the lens's tier to models.deep or models.cheap. The
+    toolset is REVIEW_TOOLS on both runner kinds, so the agent has no shell
+    and needs no OS sandbox (the cm-xq9 rule holds). run_fix_step
+    snapshots the sandbox's git state; the caller checks it afterwards with
+    git_guard.verify_git_state(run.run.git_state) to show the review left
+    the checkout as it was. `claude` is the tests' stand-in; None leaves
+    run_fix_step's own default, so this module's only binary name stays
+    there (cm-c60)."""
+    started = time.monotonic()
+    run = run_fix_step(sandbox, prompt, model=model, timeout=timeout, max_turns=max_turns,
+                       tools=REVIEW_TOOLS, runner=runner,
+                       **({"claude": claude} if claude is not None else {}))
+    return ReviewStepRun(run, time.monotonic() - started)
 
 
 def _argv_settings(argv):
