@@ -21,11 +21,15 @@ PREFLIGHT_FAILED verdicts are the record's ending states, not a CLEAN.
 launched through ``green_gate.isolated_argv``, the sweep's own wrapping, after
 the sandbox's self-test has passed on the clone; a missing sandbox refuses
 the run before any step, and there is no unsandboxed path. On a hosted runner
-the VM is the boundary, as for the sweep. Each step gets green_gate's
-allowlisted environment and a fresh HOME and TMPDIR in a scratch directory
-made in the run directory, not under ``/tmp``, since on Linux the sandbox
-grants nothing there and a suite that tests the sandbox itself fails from it
-(cm-afyh).
+the VM is the boundary, as for the sweep. The clone is in the run directory,
+not under ``/tmp``, since on Linux the sandbox grants nothing there and a
+suite that tests the sandbox itself fails from a clone there (cm-afyh). Each
+step gets green_gate's allowlisted environment and a fresh HOME and TMPDIR in
+a scratch directory in the system temporary directory, as the sweep's test
+run and the mutation runner's selections do: one made in the run directory
+gives a TMPDIR too long for a Unix socket's path and puts a test's files
+under ``.git``, and this repository's own suite fails four tests there
+(measured on cm-8ap.29).
 
 **When the record starts.** After round 0 has a result to write, not before:
 a refusal found while preparing (no sandbox, no suite command, a test path
@@ -207,7 +211,7 @@ def _in_run_directory(repo, run, state, trees, settings, *, bead, base, head, br
     try:
         result = rounds.run_round0(
             checkout.path, base=base, head=head, steps=steps,
-            run=step_runner(repo, trees.directory, hosted=hosted),
+            run=step_runner(repo, hosted=hosted),
             test_paths=gate["test_paths"], test_excludes=gate["test_excludes"],
             ast_grep=_which_ast_grep(), n=1)
     except rounds.Round0Error as error:
@@ -252,7 +256,7 @@ def _steps(run, state, gate, checkout) -> list:
     return steps
 
 
-def step_runner(source, scratch_parent, *, hosted):
+def step_runner(source, *, hosted):
     """Round 0's run function (gate/rounds.RunFunction): each step in the
     checkout, launched as green_gate launches a test run (module docstring,
     "Round 0 runs only in the OS sandbox locally"), in its own process group
@@ -266,7 +270,7 @@ def step_runner(source, scratch_parent, *, hosted):
 
     def run(step, checkout):
         checkout = Path(checkout)
-        scratch = tempfile.mkdtemp(prefix="gate-step-", dir=str(scratch_parent))
+        scratch = tempfile.mkdtemp(prefix="curamoir-gate-step-")
         try:
             return _run_step(step, checkout, Path(scratch), source, hosted)
         finally:
