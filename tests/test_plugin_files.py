@@ -21,9 +21,7 @@ from pathlib import Path
 import pytest
 
 from curamoir import doctor, fix_step, plugin_files, scaffold, sweep
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
+from tests.repo_root import REPO_ROOT
 
 # --- the checkout: unchanged ------------------------------------------------------------
 

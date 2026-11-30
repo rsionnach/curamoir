@@ -42,8 +42,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
-ROOT = Path(__file__).resolve().parents[2]
+from tests.repo_root import REPO_ROOT as ROOT
 
 #: What building and installing the wheel needs from the uv cache, written
 #: here rather than read from pyproject.toml: the build backend
@@ -113,16 +112,18 @@ def test_a_uv_that_cannot_make_the_probe_goes_the_same_way(tmp_path, monkeypatch
     _fails_naming_require(lambda: _skip_unless_cached(step, tmp_path), "uv said why")
 
 
-@pytest.mark.parametrize("required", [False, True], ids=["not-required", "required"])
-def test_the_fixture_reports_a_missing_uv_through_unavailable(monkeypatch, required):
+def test_the_fixture_skips_on_a_missing_uv_through_unavailable(monkeypatch):
     """The fixture's own lookup (_uv), not only _unavailable: no uv on PATH
-    skips, or fails naming REQUIRE where it is set."""
+    skips where REQUIRE is not set."""
     monkeypatch.setattr(shutil, "which", lambda name: None)
     monkeypatch.delenv(REQUIRE, raising=False)
-    if not required:
-        with pytest.raises(pytest.skip.Exception, match="uv is not installed"):
-            _uv()
-        return
+    with pytest.raises(pytest.skip.Exception, match="uv is not installed"):
+        _uv()
+
+
+def test_the_fixture_fails_on_a_missing_uv_where_required(monkeypatch):
+    """The same lookup fails, naming REQUIRE, where it is set."""
+    monkeypatch.setattr(shutil, "which", lambda name: None)
     monkeypatch.setenv(REQUIRE, "1")
     _fails_naming_require(_uv, "uv is not installed")
 

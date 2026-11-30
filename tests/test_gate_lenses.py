@@ -9,14 +9,16 @@ builds a wheel and compares them byte for byte.
 
 import dataclasses
 import re
-from pathlib import Path
 
 import pytest
 
 from curamoir import plugin_files
 from curamoir.gate import lenses
+from tests.repo_root import REPO_ROOT
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+# The four round-1 lenses (R5-R2): the minimum the parametrised tests below
+# run over, so an emptied LENS_NAMES fails here rather than skipping them.
+assert len(lenses.LENS_NAMES) == 4
 
 DOCUMENTED = {
     "correctness": (True, "deep", True),
