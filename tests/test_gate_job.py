@@ -438,7 +438,9 @@ def test_a_failing_round_0_ends_preflight_failed_and_dispatches_nothing(
     assert saved["rounds"][0]["preflight"]["steps"][0]["exit"] == 3
     assert calls(reviewers) == []
     assert not (repo / ".curamoir" / "state" / "r5" / BEAD / "round-2").exists()
-    assert gate_lines(repo)[0]["outcome"] == "failure"
+    (ledger,) = gate_lines(repo)
+    assert ledger["outcome"] == "failure"
+    assert not {"input_tokens", "output_tokens", "model", "cost_usd"} & ledger.keys()
     assert_no_run_directory(repo)
 
 
@@ -460,7 +462,7 @@ def test_an_over_budget_round_is_refused_with_the_budget_verdict_before_any_disp
     assert calls(reviewers) == []
     (ledger,) = gate_lines(repo)
     assert (ledger["outcome"], ledger["reason"]) == ("refused", "budget")
-    assert "input_tokens" not in ledger
+    assert not {"input_tokens", "output_tokens", "model", "cost_usd"} & ledger.keys()
 
 
 def test_no_os_sandbox_refuses_and_runs_nothing(repo, capsys, reviewers, monkeypatch):
@@ -579,6 +581,40 @@ def test_a_stopped_round_1_keeps_the_raw_output_of_the_attempts_that_finished(
         "correctness-1.payload.json", "correctness-1.report.md"]
     assert "R5-FINDINGS" in (raw / "correctness-1.report.md").read_text(encoding="utf-8")
     assert [c["lens"] for c in calls(reviewers)] == ["correctness"]
+    # The calls that started spent money nobody measured: never $0.
+    (ledger,) = gate_lines(repo)
+    assert ledger["outcome"] == "failure"
+    assert (ledger["input_tokens"], ledger["output_tokens"]) == ("unrecorded", "unrecorded")
+    assert ledger["model"] == "claude-opus-5" and "cost_usd" not in ledger
+
+
+@needs_ast_grep
+def test_a_round_1_that_crashes_leaves_unrecorded_spend_on_the_line(
+        repo, capsys, reviewers, sandbox, monkeypatch):
+    def crash(*args, **options):
+        raise RuntimeError("the merge fell over")
+
+    monkeypatch.setattr(rounds, "run_round1", crash)
+
+    code, line, _ = gate(repo, capsys)
+
+    assert code != runner.EXIT_SUCCESS and "the merge fell over" in line["reason"]
+    (ledger,) = gate_lines(repo)
+    assert ledger["outcome"] == "failure"
+    assert (ledger["input_tokens"], ledger["output_tokens"]) == ("unrecorded", "unrecorded")
+    assert ledger["model"] == "claude-opus-5" and "cost_usd" not in ledger
+
+
+@needs_ast_grep
+def test_a_round_1_where_no_call_started_drops_the_provisional_cost(
+        repo, capsys, reviewers, sandbox, monkeypatch, tmp_path):
+    monkeypatch.setattr(gate_job, "CLAUDE", str(tmp_path / "no-such-claude"))
+
+    code, line, _ = gate(repo, capsys)
+
+    assert code == runner.EXIT_SUCCESS and len(line["round1"]["unavailable"]) == 4
+    (ledger,) = gate_lines(repo)
+    assert not {"input_tokens", "output_tokens", "model", "cost_usd"} & ledger.keys()
 
 
 @needs_ast_grep

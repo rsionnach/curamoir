@@ -41,7 +41,12 @@ run, since this slice has no flag to replace one.
 counts are summed over every reviewer call and ``cost_usd`` is the sum of the
 payloads' ``total_cost_usd``. A count round 1 could not total is written as
 ``budget.UNRECORDED``, as the sweep writes one (sweep_job.line_cost_fields),
-and an unknown cost is left out.
+and an unknown cost is left out. Once the budget pre-check has passed and
+before the first reviewer starts, the line is noted provisionally with both
+counts UNRECORDED and the deep model, as the sweep notes a call before it
+starts: a run stopped or failed during round 1 reads as unmeasured spend,
+never as $0. Round 1's own fields replace that note when it returns. A run
+refused for BUDGET, or ending at round 0, made no call and notes nothing.
 """
 
 from __future__ import annotations
@@ -87,6 +92,11 @@ REVIEW_ROUND = 2
 STEP_TAIL_BYTES = 1 << 20
 STEP_OUTPUT_CAP = 256 << 20
 SEVERITIES = ("CRITICAL", "IMPORTANT", "MINOR")
+#: Every top-level field ledger_fields may write: what the provisional note
+#: before round 1 is corrected over.
+LEDGER_COST_FIELDS = frozenset({"input_tokens", "output_tokens", budget.CACHE_WRITE_FIELD,
+                                budget.CACHE_READ_FIELD, "model", "cost_usd"})
+
 TOKEN_FIELDS = ("input_tokens", "output_tokens", budget.CACHE_WRITE_FIELD,
                 budget.CACHE_READ_FIELD)
 
@@ -357,6 +367,13 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
             _fail(run, state, f"{over}; and the BUDGET verdict could not be recorded: {error}")
         _refuse(run, state, Reason.BUDGET, over, kind="BUDGET")
     review_options = config["gate"]["review"]
+    # Provisional, as the sweep notes a call's cost before it starts
+    # (sweep_job.note_cost, `pending`): from here a reviewer may spend, so
+    # a run that ends now (stopped, crashed, failed) reads as spend nobody
+    # measured, never as $0 (budget.month_to_date counts it unrecorded).
+    # Replaced below by what the calls reported.
+    run.note(input_tokens=budget.UNRECORDED, output_tokens=budget.UNRECORDED,
+             model=config["models"]["deep"])
     kept = {}
     try:
         result = rounds.run_round1(review, dispatches, head=head, n=REVIEW_ROUND,
@@ -369,6 +386,8 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
         _write_raw(settings["path"].parent, kept, notice)
         raise
     fields = ledger_fields(result, config["models"]["deep"])
+    run.unnote(*(LEDGER_COST_FIELDS - fields.keys()))
+    run.note(**fields)
     settings["ledger"] = fields
     state["round1"] = _round1_state(result, estimate)
     # Before the round is appended, so a failed append keeps the reviewers'
