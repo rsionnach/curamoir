@@ -30,7 +30,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from curamoir import fix_step, gate_job, green_gate, os_sandbox, runner
+from curamoir import budget, fix_step, gate_job, green_gate, os_sandbox, runner
 from curamoir.cli import main
 from curamoir.gate import record, rounds, worktrees
 from curamoir.ledger import repo_ledger
@@ -132,8 +132,9 @@ def payloads(no_usage=(), no_cache=()):
 @pytest.fixture
 def reviewers(tmp_path, monkeypatch):
     """Point gate_job.CLAUDE at a stand-in answering by the lens its prompt
-    names: `.marker` is the file each call appends a JSON line to, and
-    `.install(results)` replaces the answers."""
+    names: `.marker` is the file each call appends a JSON line to (with the
+    brief file's text, or None, and whether the prompt names that file),
+    and `.install(results)` replaces the answers."""
     marker = tmp_path / "calls.jsonl"
 
     def install(results):
@@ -145,8 +146,12 @@ def reviewers(tmp_path, monkeypatch):
             f"results = {results!r}\n"
             "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
             "lens = prompt.split('lens ')[1].split('.')[0]\n"
+            "brief = None\n"
+            "if os.path.isfile('.curamoir-review/brief.md'):\n"
+            "    brief = open('.curamoir-review/brief.md', encoding='utf-8').read()\n"
             f"with open({str(marker)!r}, 'a', encoding='utf-8') as out:\n"
-            "    out.write(json.dumps({'lens': lens, 'brief': 'Bead brief:' in prompt,\n"
+            "    out.write(json.dumps({'lens': lens, 'brief': brief,\n"
+            "        'brief_named': '`.curamoir-review/brief.md`' in prompt,\n"
             "        'diff': os.path.isfile('.curamoir-review/change.diff'),\n"
             "        'model': sys.argv[sys.argv.index('--model') + 1]}) + '\\n')\n"
             "print(json.dumps(results[lens]))\n", encoding="utf-8")
@@ -357,7 +362,8 @@ def test_a_clean_run_records_both_rounds_and_the_raw_output_and_exits_0(
     made = calls(reviewers)
     assert sorted(c["lens"] for c in made) == ["clarity", "correctness", "edge_cases",
                                                "provenance"]
-    assert all(c["brief"] and c["diff"] for c in made)
+    assert all(c["brief"] == "Add the limit.\n" and c["brief_named"] and c["diff"]
+               for c in made)
     # Every round-0 step went through the OS sandbox, after its self-test.
     assert sandbox.self_tests and [argv[0] for argv in sandbox.wrapped] == [sys.executable] * 2
 
@@ -464,6 +470,11 @@ def test_an_over_budget_round_is_refused_with_the_budget_verdict_before_any_disp
     assert (ledger["outcome"], ledger["reason"]) == ("refused", "budget")
     assert not {"input_tokens", "output_tokens", "model", "cost_usd"} & ledger.keys()
 
+    # The BUDGET record stays; the next run is refused saying how to recover.
+    code, line, _ = gate(repo, capsys)
+    assert code == runner.EXIT_REFUSED and line["reason"] == RECORD_EXISTS
+    assert record_of(repo) == saved
+
 
 def test_no_os_sandbox_refuses_and_runs_nothing(repo, capsys, reviewers, monkeypatch):
     absent = Absent()
@@ -486,9 +497,76 @@ def test_an_existing_record_is_refused_and_kept(repo, capsys, reviewers, sandbox
     code, line, _ = gate(repo, capsys)
 
     assert code == runner.EXIT_REFUSED
-    assert line["state"] == "REFUSED" and f".curamoir/state/r5/{BEAD}/record.json" in line["reason"]
+    assert line["state"] == "REFUSED" and line["reason"] == RECORD_EXISTS
     assert path.read_text(encoding="utf-8") == '{"rounds": []}\n'
     assert sandbox.wrapped == [] and calls(reviewers) == []
+
+
+RECOVERY = (f"to run the gate for {BEAD} again from the start, remove its record directory "
+            f".curamoir/state/r5/{BEAD}/")
+RECORD_EXISTS = (f"a gate record for {BEAD} already exists at "
+                 f".curamoir/state/r5/{BEAD}/record.json; this slice does not replace one: "
+                 + RECOVERY)
+
+
+def test_raw_output_left_from_an_earlier_run_without_its_record_is_refused(
+        repo, capsys, reviewers, sandbox):
+    """The record and its raw output live together: a round-2/ left behind
+    when only record.json was removed would mix with the new run's."""
+    directory = repo / ".curamoir" / "state" / "r5" / BEAD
+    (directory / "round-2").mkdir(parents=True)
+    (directory / "round-2" / "clarity-2.report.md").write_text("old\n", encoding="utf-8")
+    (directory / record.LOCK_NAME).write_text("", encoding="utf-8")
+
+    code, line, _ = gate(repo, capsys)
+
+    assert code == runner.EXIT_REFUSED and line["state"] == "REFUSED"
+    assert line["reason"] == (f".curamoir/state/r5/{BEAD}/ holds round-2 from an earlier run "
+                              "but no record, and a new run's raw output would be mixed with "
+                              "it: " + RECOVERY)
+    assert (directory / "round-2" / "clarity-2.report.md").read_text(encoding="utf-8") == "old\n"
+    assert sandbox.wrapped == [] and sandbox.self_tests == [] and calls(reviewers) == []
+
+
+def test_only_the_records_lock_is_not_a_leftover(tmp_path):
+    (tmp_path / record.LOCK_NAME).write_text("", encoding="utf-8")
+    assert gate_job._leftovers(tmp_path) == []
+    assert gate_job._leftovers(tmp_path / "absent") == []
+    (tmp_path / "round-2").mkdir()
+    (tmp_path / "notes.txt").write_text("", encoding="utf-8")
+    assert gate_job._leftovers(tmp_path) == ["notes.txt", "round-2"]
+
+
+def test_a_prompt_over_the_argv_bound_is_refused_before_anything_runs(
+        repo, capsys, reviewers, sandbox, monkeypatch):
+    monkeypatch.setattr(rounds, "MAX_PROMPT_BYTES", 100)
+
+    code, line, _ = gate(repo, capsys)
+
+    assert code == runner.EXIT_REFUSED and line["state"] == "REFUSED"
+    assert "over the 100-byte bound" in line["reason"]
+    assert "nothing was dispatched" in line["reason"]
+    assert sandbox.wrapped == [] and sandbox.self_tests == [] and calls(reviewers) == []
+    assert not (repo / ".curamoir" / "state" / "r5").exists()
+
+
+@needs_ast_grep
+def test_a_brief_over_the_single_argument_limit_reaches_every_reviewer_as_a_file(
+        repo, capsys, reviewers, sandbox, tmp_path):
+    """Linux refuses one argv string over 128 KiB (E2BIG): a brief that size
+    embedded in the prompt would fail every call to start."""
+    configure(repo, per_run=10)  # the brief's bytes count in the estimate
+    text = "Add the limit.\n" + "x" * (200 << 10) + "\n"
+    brief = tmp_path / "brief.md"
+    brief.write_text(text, encoding="utf-8")
+
+    code, line, err = gate(repo, capsys, "--brief", str(brief))
+
+    assert code == runner.EXIT_SUCCESS, err
+    assert line["state"] == "REVIEWED" and line["round1"]["unavailable"] == []
+    assert line["round1"]["checkout_changed"] == ""
+    made = calls(reviewers)
+    assert len(made) == 4 and all(c["brief"] == text and c["brief_named"] for c in made)
 
 
 @pytest.mark.parametrize(("extra", "why"), [
@@ -524,29 +602,130 @@ def test_a_suite_with_nothing_to_run_cannot_be_detected_and_is_refused(
 
 # --- the review's fix round: the budget's month, raw output, the ledger, quoting ------
 
-@needs_ast_grep
-def test_the_months_remainder_bounds_round_1_when_it_is_below_the_per_run_ceiling(
-        repo, capsys, reviewers, sandbox):
-    """With on_ceiling: warn the job guard lets the run through near the
-    monthly ceiling, and the pre-check then uses what is left of the month
-    ($0.10 of $15), not the per-run ceiling ($2)."""
+def set_on_ceiling(repo, value):
     path = repo / ".curamoir" / "curamoir.yaml"
-    path.write_text(path.read_text(encoding="utf-8").replace("on_ceiling: pause",
-                                                             "on_ceiling: warn"),
-                    encoding="utf-8")
+    text = path.read_text(encoding="utf-8")
+    assert "on_ceiling: pause" in text
+    path.write_text(text.replace("on_ceiling: pause", f"on_ceiling: {value}"), encoding="utf-8")
+
+
+def spend(repo, output_tokens):
+    """A sweep line this month: claude-sonnet-5 at $10 per million output
+    tokens, so 1_490_000 is $14.90."""
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    # $14.90 on claude-sonnet-5 at $10 per million output tokens.
     repo_ledger(repo).record(kind="job", job="sweep", reason=None, message="earlier",
                              run_id="a1b2c3d4e5f6", outcome="success", started=now, ended=now,
                              at=now, model="claude-sonnet-5", input_tokens=0,
-                             output_tokens=1_490_000)
+                             output_tokens=output_tokens)
 
-    code, line, _ = gate(repo, capsys)
 
-    assert code == runner.EXIT_REFUSED and line["state"] == "BUDGET"
-    assert "over the $0.10 remaining" in line["reason"]
-    assert calls(reviewers) == []
-    assert_no_run_directory(repo)
+def remaining(repo, on_ceiling):
+    config = gate_job.strict_config(repo)
+    config["budget"]["on_ceiling"] = on_ceiling
+    notices = []
+    run = SimpleNamespace(ledger=repo_ledger(repo),
+                          now=lambda: datetime.datetime.now(datetime.timezone.utc))
+    found = gate_job._remaining(run, config, budget.PriceTable(config["budget"]["prices"]),
+                                notices.append)
+    return found, notices
+
+
+@needs_ast_grep
+def test_under_warn_the_months_remainder_does_not_bound_round_1(
+        repo, capsys, reviewers, sandbox):
+    """With on_ceiling: warn the job guard lets the run through near the
+    monthly ceiling, and so does the pre-check: only the per-run ceiling
+    ($2) bounds round 1, not what is left of the month ($0.10 of $15), and
+    a notice says the monthly ceiling is passed."""
+    set_on_ceiling(repo, "warn")
+    spend(repo, 1_490_000)
+
+    code, line, err = gate(repo, capsys)
+
+    assert code == runner.EXIT_SUCCESS and line["state"] == "REVIEWED", err
+    assert ("the $15.00 monthly ceiling is passed, or would be by this run (month-to-date "
+            "$14.90); budget.on_ceiling is warn, so only the $2.00 per-run ceiling bounds "
+            "round 1") in err
+    assert len(calls(reviewers)) == 4
+
+
+def test_under_warn_a_month_over_its_ceiling_leaves_the_per_run_ceiling(repo):
+    spend(repo, 1_600_000)  # $16.00 of $15
+
+    (found, notices) = remaining(repo, "warn")
+
+    assert found == (2, None)
+    assert len(notices) == 1 and "monthly ceiling is passed" in notices[0]
+
+
+def test_under_pause_the_months_remainder_bounds_round_1(repo):
+    spend(repo, 1_490_000)
+
+    ((left, why), notices) = remaining(repo, "pause")
+
+    assert left == pytest.approx(0.10) and why is None and notices == []
+
+
+@pytest.mark.parametrize("tokens", [1_500_000, 1_600_000], ids=["at", "over"])
+def test_under_pause_a_month_at_or_over_its_ceiling_is_refused_saying_so(repo, tokens):
+    spend(repo, tokens)
+
+    ((left, why), notices) = remaining(repo, "pause")
+
+    assert left == 0 and notices == []
+    spent = tokens / 100_000
+    assert why == (f"month-to-date spend ${spent:.2f} is already at or over the $15.00 "
+                   "monthly ceiling")
+    estimate = rounds.RoundEstimate({"clarity": 0.5}, 0.5)
+    refusal = rounds.check_budget(estimate, left, exhausted=why)
+    assert refusal == (f"round 1 is estimated at $0.50 (clarity $0.5000), but {why}; nothing "
+                       "was dispatched")
+    assert "-" not in refusal.replace("month-to-date", "")
+
+
+def test_a_month_under_its_ceiling_by_more_than_a_run_leaves_the_per_run_ceiling(repo):
+    assert remaining(repo, "pause") == ((2, None), [])
+
+
+def test_one_raw_file_that_cannot_be_encoded_does_not_stop_the_others(tmp_path):
+    """A lone surrogate (a JSON \\ud800 escape in a reviewer's reply) is
+    written escaped, and a file that still cannot be written is one notice
+    naming it; the lenses after it are written."""
+    raw = {"correctness": [{"report_text": "ok \ud800 R5-FINDINGS: []\n",
+                            "payload": {"result": "ok \ud800"}}],
+           "edge_cases": [{"report_text": "fine\n", "payload": {"result": "fine"}}],
+           "clarity": [{"report_text": "also fine\n", "payload": None}]}
+    notices = []
+
+    gate_job._write_raw(tmp_path, raw, notices.append)
+
+    target = tmp_path / "round-2"
+    assert sorted(p.name for p in target.iterdir()) == [
+        "clarity-1.report.md", "correctness-1.payload.json", "correctness-1.report.md",
+        "edge_cases-1.payload.json", "edge_cases-1.report.md"]
+    assert (target / "correctness-1.report.md").read_text(encoding="utf-8") == (
+        "ok \\ud800 R5-FINDINGS: []\n")
+    assert json.loads((target / "correctness-1.payload.json").read_text(
+        encoding="utf-8")) == {"result": "ok \ud800"}
+    assert notices == []
+
+
+def test_raw_files_that_cannot_be_written_are_one_notice_naming_each(tmp_path):
+    (tmp_path / "round-2" / "correctness-1.report.md").mkdir(parents=True)  # a write fails
+    raw = {"correctness": [{"report_text": "x\n", "payload": {"bad": {1, 2}}}],
+           "edge_cases": [{"report_text": "fine\n", "payload": {"result": "fine"}}]}
+    notices = []
+
+    gate_job._write_raw(tmp_path, raw, notices.append)
+
+    target = tmp_path / "round-2"
+    assert (target / "edge_cases-1.report.md").read_text(encoding="utf-8") == "fine\n"
+    assert (target / "edge_cases-1.payload.json").exists()
+    assert not (target / "correctness-1.payload.json").exists()
+    (notice,) = notices
+    assert notice.startswith(f"round 1's raw output could not all be written to {target}; "
+                             "skipped: correctness-1.report.md (IsADirectoryError")
+    assert "correctness-1.payload.json (TypeError" in notice
 
 
 @needs_ast_grep
@@ -586,6 +765,15 @@ def test_a_stopped_round_1_keeps_the_raw_output_of_the_attempts_that_finished(
     assert ledger["outcome"] == "failure"
     assert (ledger["input_tokens"], ledger["output_tokens"]) == ("unrecorded", "unrecorded")
     assert ledger["model"] == "claude-opus-5" and "cost_usd" not in ledger
+
+    # The record has round 0 and no verdict; the next run is refused, saying
+    # how to recover, and the record and raw output are kept.
+    saved = record_of(repo)
+    assert [r["kind"] for r in saved["rounds"]] == ["preflight"] and "verdict" not in saved
+    capsys.readouterr()  # the stopped run's own state line
+    code, line, _ = gate(repo, capsys)
+    assert code == runner.EXIT_REFUSED and line["reason"] == RECORD_EXISTS
+    assert record_of(repo) == saved and (raw / "correctness-1.report.md").exists()
 
 
 @needs_ast_grep

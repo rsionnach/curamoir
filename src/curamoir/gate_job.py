@@ -34,8 +34,34 @@ under ``.git``, and this repository's own suite fails four tests there
 
 **When the record starts.** After round 0 has a result to write, not before:
 a refusal found while preparing (no sandbox, no suite command, a test path
-round 0 refuses) then leaves no record, which would otherwise block the next
-run, since this slice has no flag to replace one.
+round 0 refuses, a prompt over rounds.MAX_PROMPT_BYTES) then leaves no
+record, which would otherwise block the next run, since this slice has no
+flag to replace one.
+
+**A record is never replaced.** Once started, a record stays, so an earlier
+run's record is never lost by accident. A run that ends after round 0 leaves
+one behind: a round 1 that is stopped (^C, Terminated), fails or crashes
+leaves round 0 and no verdict, and a BUDGET refusal leaves a BUDGET verdict.
+The next run for the bead is then refused before anything runs, and the
+refusal names the record and the recovery: remove the bead's record
+directory, ``.curamoir/state/r5/<bead>/``, to run the gate again from the
+start. The record and its raw output (``round-2/``) live together in that
+directory, so a run is also refused, with the same recovery, when there is
+no record but the directory holds anything other than the record's lock
+(a ``round-2/`` left from an earlier run): the new run's raw output would
+otherwise be mixed with the old.
+
+**The brief and the diff are files** in the review clone
+(rounds.REVIEW_BRIEF_PATH, rounds.REVIEW_DIFF_PATH), written before any
+reviewer starts and named in the prompt, not embedded in it: the prompt is
+one argv word, which Linux caps at 128 KiB.
+
+**The budget pre-check follows ``budget.on_ceiling``** as the job's budget
+guard does (``_remaining``). With ``pause`` round 1 may spend the per-run
+ceiling or what is left of the month, whichever is smaller, never below $0;
+a month already at or over its ceiling is refused saying so. With ``warn``
+the month's remainder is not applied, only the per-run ceiling, and a
+notice says the monthly ceiling is passed.
 
 **The ledger line** (Rob, 2026-11-30). It names ``models.deep``, its token
 counts are summed over every reviewer call and ``cost_usd`` is the sum of the
@@ -206,12 +232,40 @@ def _prepare(repo, run, state, *, bead, base, head, brief):
         except budget.UnknownModel:
             _refuse(run, state, Reason.BUDGET, f"model {model!r} is not in budget.prices, so "
                                                "round 1 cannot be priced before it runs")
+    dispatches = [
+        rounds.Dispatch(lens, models[name], tiers[name],
+                        rounds.review_prompt(
+                            lens, bead=bead, base=state["base"], head=state["head"],
+                            diff_path=rounds.REVIEW_DIFF_PATH,
+                            brief_path=rounds.REVIEW_BRIEF_PATH if brief_text else None))
+        for name, lens in loaded.items()]
+    oversized = rounds.oversized_prompt(dispatches)
+    if oversized is not None:
+        _refuse(run, state, Reason.GUARD_ERROR, oversized)
+    recovery = (f"to run the gate for {bead} again from the start, remove its record "
+                f"directory {_relative(repo, path.parent)}/")
     if path.exists():
         _refuse(run, state, Reason.GUARD_ERROR, f"a gate record for {bead} already exists at "
                                                 f"{_relative(repo, path)}; this slice does not "
-                                                "replace one")
-    return {"config": config, "lenses": loaded, "tiers": tiers, "models": models,
-            "prices": prices, "brief": brief_text, "path": path}
+                                                f"replace one: {recovery}")
+    leftovers = _leftovers(path.parent)
+    if leftovers:
+        _refuse(run, state, Reason.GUARD_ERROR,
+                f"{_relative(repo, path.parent)}/ holds {', '.join(leftovers)} from an earlier "
+                f"run but no record, and a new run's raw output would be mixed with it: "
+                f"{recovery}")
+    return {"config": config, "prices": prices, "brief": brief_text, "path": path,
+            "dispatches": dispatches}
+
+
+def _leftovers(directory: Path) -> list:
+    """What the bead's record directory holds besides the record's lock
+    (module docstring, "A record is never replaced"), sorted by name."""
+    try:
+        return sorted(entry.name for entry in directory.iterdir()
+                      if entry.name != record.LOCK_NAME)
+    except FileNotFoundError:
+        return []
 
 
 def _in_run_directory(repo, run, state, trees, settings, *, bead, base, head, branch, notice):
@@ -346,19 +400,18 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
     config = settings["config"]
     try:
         review = trees.clone(head)
-        # Before any reviewer starts, so the diff file is in the git-state
-        # baseline each review snapshots.
-        diff_path, diff_bytes = rounds.write_review_diff(review.path, base, head)
+        # Before any reviewer starts, so the diff and brief files are in
+        # the git-state baseline each review snapshots.
+        _, given_bytes = rounds.write_review_diff(review.path, base, head)
+        if settings["brief"]:
+            given_bytes += rounds.write_review_brief(review.path, settings["brief"])[1]
     except (worktrees.WorktreeError, GitGuardError, OSError) as error:
         _fail(run, state, f"round 1's clone could not be made: {error}")
-    dispatches = [
-        rounds.Dispatch(lens, settings["models"][name], settings["tiers"][name],
-                        rounds.review_prompt(lens, bead=bead, base=base, head=head,
-                                             diff_path=diff_path,
-                                             brief_text=settings["brief"]))
-        for name, lens in settings["lenses"].items()]
-    estimate = rounds.estimate_round1(dispatches, diff_bytes, settings["prices"])
-    over = rounds.check_budget(estimate, _remaining(run, config, settings["prices"]))
+    # Built (and size-checked) in _prepare, naming the files written above.
+    dispatches = settings["dispatches"]
+    estimate = rounds.estimate_round1(dispatches, given_bytes, settings["prices"])
+    remaining, exhausted = _remaining(run, config, settings["prices"], notice)
+    over = rounds.check_budget(estimate, remaining, exhausted=exhausted)
     if over is not None:
         try:
             record.set_verdict(repo, bead, "BUDGET", tree_sha=_tree(repo, head), head_sha=head,
@@ -456,34 +509,65 @@ def _round1_state(result, estimate) -> dict:
 def _write_raw(directory: Path, raw: dict, notice) -> None:
     """Every attempt's report and payload beside the record (the record's
     lens entries have no key for them): ``round-2/<lens>-<attempt>.report.md``
-    and ``.payload.json``. A write that fails is a notice; the round stands."""
+    and ``.payload.json``. Each file is written on its own, as UTF-8 with
+    anything it cannot encode (a lone surrogate from a JSON ``\\ud800``)
+    backslash-escaped, so one file that cannot be written never stops the
+    others. What could not be written is one notice naming each file; the
+    round stands."""
     target = directory / f"round-{REVIEW_ROUND}"
     try:
         target.mkdir(parents=True, exist_ok=True)
-        for name, attempts in raw.items():
-            for number, attempt in enumerate(attempts, 1):
-                if attempt.get("report_text") is not None:
-                    (target / f"{name}-{number}.report.md").write_text(
-                        attempt["report_text"], encoding="utf-8")
-                if attempt.get("payload") is not None:
-                    (target / f"{name}-{number}.payload.json").write_text(
-                        json.dumps(attempt["payload"], indent=2, sort_keys=True) + "\n",
-                        encoding="utf-8")
-    except (OSError, TypeError, ValueError) as error:
-        notice(f"round 1's raw output could not all be written to {target}: {error}")
+    except OSError as error:
+        notice(f"round 1's raw output could not be written to {target}: {error}")
+        return
+    skipped = []
+    for name, attempts in raw.items():
+        for number, attempt in enumerate(attempts, 1):
+            for kind, key in (("report.md", "report_text"), ("payload.json", "payload")):
+                if attempt.get(key) is None:
+                    continue
+                filename = f"{name}-{number}.{kind}"
+                try:
+                    text = (attempt[key] if key == "report_text" else
+                            json.dumps(attempt[key], indent=2, sort_keys=True) + "\n")
+                    (target / filename).write_text(text, encoding="utf-8",
+                                                   errors="backslashreplace")
+                except (OSError, TypeError, ValueError, RecursionError) as error:
+                    skipped.append(f"{filename} ({type(error).__name__}: {error})")
+    if skipped:
+        notice(f"round 1's raw output could not all be written to {target}; skipped: "
+               + "; ".join(skipped))
 
 
-def _remaining(run, config, prices) -> float:
-    """What round 1 may spend: the per-run ceiling, or the month's remainder
-    when that is smaller and can be computed (a ledger naming a model the
-    table does not price cannot)."""
+def _remaining(run, config, prices, notice):
+    """What round 1 may spend, as (dollars, why nothing remains or None),
+    following ``budget.on_ceiling`` as the job's budget guard does (module
+    docstring, "The budget pre-check"). The per-run ceiling always bounds
+    it. With ``pause``, so does the month's remainder when it is smaller,
+    clamped at $0, and a month at or over its ceiling comes with the
+    sentence that says so. With ``warn`` the month is not applied, and when
+    its remainder is below the per-run ceiling (the guard's own warning
+    point) a notice says the monthly ceiling is passed. A month that cannot
+    be totalled (a ledger naming a model the table does not price) leaves
+    the per-run ceiling alone, as before."""
     ceilings = config["budget"]
-    remaining = ceilings["per_run_ceiling_usd"]
+    per_run, monthly = ceilings["per_run_ceiling_usd"], ceilings["monthly_ceiling_usd"]
     try:
         spent = budget.month_to_date(run.ledger, prices, run.now()).usd
     except budget.UnknownModel:
-        return remaining
-    return min(remaining, ceilings["monthly_ceiling_usd"] - spent)
+        return per_run, None
+    left = monthly - spent
+    if left >= per_run:
+        return per_run, None
+    if ceilings["on_ceiling"] == "warn":
+        notice(f"the ${monthly:.2f} monthly ceiling is passed, or would be by this run "
+               f"(month-to-date ${spent:.2f}); budget.on_ceiling is warn, so only the "
+               f"${per_run:.2f} per-run ceiling bounds round 1")
+        return per_run, None
+    if left <= 0:
+        return 0.0, (f"month-to-date spend ${spent:.2f} is already at or over the "
+                     f"${monthly:.2f} monthly ceiling")
+    return left, None
 
 
 def _current_branch(repo) -> str:

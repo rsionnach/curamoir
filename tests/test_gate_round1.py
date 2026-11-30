@@ -26,13 +26,16 @@ from curamoir.fix_step import FixStepRun, ReviewStepRun
 from curamoir.gate import findings, lenses, record, rounds
 from curamoir.gate.rounds import (
     CHARS_PER_TOKEN,
+    MAX_PROMPT_BYTES,
     OUTPUT_ALLOWANCE,
+    REVIEW_BRIEF_PATH,
     REVIEW_DIFF_PATH,
     Dispatch,
     check_budget,
     estimate_round1,
     review_prompt,
     run_round1,
+    write_review_brief,
     write_review_diff,
 )
 from tests import claude_payloads
@@ -114,7 +117,7 @@ def run(seam, **extra):
 def test_the_prompt_names_the_round_the_checkout_the_scope_and_the_diff_file():
     lens = LENSES["correctness"]
     prompt = review_prompt(lens, bead="cm-x.1", base=BASE, head=HEAD,
-                           diff_path=REVIEW_DIFF_PATH, brief_text="Add the thing.")
+                           diff_path=REVIEW_DIFF_PATH, brief_path=REVIEW_BRIEF_PATH)
 
     lines = prompt.split("\n\n")
     assert lines[0] == "Round 1 review of bead cm-x.1, lens correctness."
@@ -123,7 +126,8 @@ def test_the_prompt_names_the_round_the_checkout_the_scope_and_the_diff_file():
     assert "`walked`" in lines[1] and "not on disk" in lines[1]
     assert f"{BASE}..{HEAD}" in lines[2] and "outside the diff" in lines[2]
     assert f"`{REVIEW_DIFF_PATH}`" in lines[3] and "diff in your brief" in lines[3]
-    assert "Add the thing." in prompt
+    # The brief is named by its file, never embedded (MAX_PROMPT_BYTES).
+    assert f"`{REVIEW_BRIEF_PATH}`" in lines[4] and "brief" in lines[4]
     focus = "Focus: correctness only \u2014 do not comment on other dimensions."
     assert prompt.endswith(f"\n\n{focus}\n\n{lens.body}")
 
@@ -133,7 +137,7 @@ def test_the_lens_body_is_last_so_the_contract_ends_the_prompt():
         prompt = review_prompt(lens, bead="b", base=BASE, head=HEAD, diff_path="d")
         assert prompt.endswith(lens.body)
         assert prompt.rindex("## Output contract") > prompt.index("Focus:")
-        assert "Bead brief" not in prompt
+        assert "The bead's brief" not in prompt
 
 
 def test_write_review_diff_writes_the_function_context_diff_into_the_clone(tmp_path):
@@ -167,6 +171,44 @@ def test_write_review_diff_writes_the_function_context_diff_into_the_clone(tmp_p
 
 PRICES = PriceTable({"model-deep": {"input": 15.0, "output": 75.0},
                      "model-cheap": {"input": 1.0, "output": 5.0}})
+
+
+def test_write_review_brief_writes_the_brief_beside_the_diff_in_the_clone(tmp_path):
+    text = "Add the limit \u2014 and say why.\n" + "x" * (200 << 10)
+
+    path, size = write_review_brief(tmp_path, text)
+
+    assert path == REVIEW_BRIEF_PATH and path.startswith(".curamoir-review/")
+    assert (tmp_path / path).read_text(encoding="utf-8") == text
+    assert size == len(text.encode("utf-8"))
+
+
+def test_a_brief_of_any_size_leaves_the_prompt_under_the_argv_bound():
+    """The brief is a file, so a brief over Linux's 128 KiB argument limit
+    does not reach the prompt at all."""
+    for lens in LENSES.values():
+        prompt = review_prompt(lens, bead="b", base=BASE, head=HEAD, diff_path=REVIEW_DIFF_PATH,
+                               brief_path=REVIEW_BRIEF_PATH)
+        assert len(prompt.encode("utf-8")) <= MAX_PROMPT_BYTES
+    assert rounds.oversized_prompt(dispatches()) is None
+
+
+def test_the_prompt_bound_is_under_linuxs_single_argument_limit():
+    assert MAX_PROMPT_BYTES < 128 * 1024
+
+
+def test_a_prompt_over_the_bound_is_refused_naming_the_lens_and_its_size():
+    big = "\u00e9" * (MAX_PROMPT_BYTES // 2 + 1)  # under the bound in characters, over in bytes
+    ds = dispatches({"clarity": big})
+
+    refusal = rounds.oversized_prompt(ds)
+
+    size = len(big.encode("utf-8"))
+    assert refusal == (f"the reviewer prompt is over the {MAX_PROMPT_BYTES}-byte bound "
+                       f"(clarity {size} bytes), so it could not be passed as one argument; "
+                       "nothing was dispatched")
+    exact = dispatches({"clarity": "x" * MAX_PROMPT_BYTES})
+    assert rounds.oversized_prompt(exact) is None
 
 
 def test_the_estimate_is_priced_from_prompt_bytes_the_diff_and_the_output_allowance():
@@ -454,8 +496,9 @@ def test_a_reviewer_that_edits_or_adds_an_ordinary_file_is_recorded(sandboxed, t
     assert len(result.round["merge"]["fix_list"]) == 1 and result.unavailable == ()
 
 
-def test_the_review_diff_file_alone_is_not_a_checkout_change(sandboxed, tmp_path):
+def test_the_review_diff_and_brief_files_alone_are_not_a_checkout_change(sandboxed, tmp_path):
     write_review_diff(sandboxed.path, sandboxed.base, sandboxed.base)
+    write_review_brief(sandboxed.path, "Add the limit.\n")
     claude = stand_in(tmp_path, real_results())
 
     result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
@@ -648,6 +691,50 @@ def test_a_raise_on_the_first_attempt_is_retried_and_can_succeed():
     assert result.unavailable == () and result.round["lenses"]["provenance"]["status"] == "ok"
     assert [a["failure"] for a in result.raw["provenance"]] == [
         "raised ValueError: no usable hooks", None]
+
+
+NESTED = "[" * 100_000 + "]" * 100_000
+
+
+def nested_report(lens):
+    payload = claude_payloads.success(f"Read it.\n\nR5-FINDINGS: {NESTED}\n")
+    return ReviewStepRun(FixStepRun(("claude",), 0, json.dumps(payload), ""), 0.1)
+
+
+def nested_stdout(lens):
+    return ReviewStepRun(FixStepRun(("claude",), 0, NESTED, ""), 0.1)
+
+
+@pytest.mark.parametrize("reply", [nested_report, nested_stdout], ids=["report", "stdout"])
+def test_a_reply_too_deeply_nested_to_read_is_a_failed_attempt_and_the_others_survive(reply):
+    """A RecursionError while reading one reviewer's reply (its R5-FINDINGS
+    line, or its whole stdout) is a failed attempt: retried, then
+    UNAVAILABLE, and the other lenses' results stand."""
+    plan = clean_plan()
+    plan["correctness"] = [good("correctness", finding("correctness"))]
+    plan["clarity"] = [reply("clarity")]
+    seam = Seam(plan)
+
+    result = run(seam)
+
+    assert seam.count("clarity") == 2
+    assert result.unavailable == ("clarity",)
+    assert result.reasons["clarity"].startswith("raised RecursionError: ")
+    assert all(a["failure"].startswith("raised RecursionError: ")
+               for a in result.raw["clarity"])
+    for name in ("correctness", "edge_cases", "provenance"):
+        assert result.round["lenses"][name]["status"] == "ok"
+    assert len(result.round["merge"]["fix_list"]) == 1
+    if reply is nested_report:
+        # The payload was read: its spend counts, and the reply is kept raw.
+        assert result.cost_usd == pytest.approx(4 * 0.02 + 0.02)
+        assert all(NESTED in a["report_text"] for a in result.raw["clarity"])
+    else:
+        # The call started but its payload cannot be read: spend nobody
+        # measured, never a partial sum or $0.
+        assert result.cost_usd is None and result.usage["input_tokens"] is None
+        assert all(a["payload"] is None and a["report_text"] is None
+                   for a in result.raw["clarity"])
 
 
 def test_a_keyboard_interrupt_is_not_swallowed():

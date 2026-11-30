@@ -67,7 +67,7 @@ import time
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from curamoir import fix_step, plugin_files
@@ -750,9 +750,22 @@ def _now() -> str:
 
 # ---- round 1 (R5-R2, R5-R3, R5-R9, E5-R24)
 
-#: Where the caller writes the change's diff inside the review clone. The
-#: clone is throwaway and the file untracked, so it is never committed.
+#: Where the caller writes the change's diff, and the bead's brief when it
+#: has one, inside the review clone. The clone is throwaway and the files
+#: untracked, so they are never committed. Each is a file, not prompt text:
+#: the prompt is one argv word (MAX_PROMPT_BYTES).
 REVIEW_DIFF_PATH = ".curamoir-review/change.diff"
+REVIEW_BRIEF_PATH = ".curamoir-review/brief.md"
+
+#: The largest prompt, in UTF-8 bytes, a reviewer is dispatched with.
+#: WHY: fix_step_argv passes the prompt as the single argv word after `-p`,
+#: and Linux refuses any one argv string over MAX_ARG_STRLEN (32 pages,
+#: 131072 bytes with its NUL) with E2BIG, so every call would fail to start
+#: and each lens would be retried into UNAVAILABLE. The bound stays under
+#: it with room to spare; the diff and the brief are files
+#: (REVIEW_DIFF_PATH, REVIEW_BRIEF_PATH), so only the lens body and a few
+#: lines of framing count here.
+MAX_PROMPT_BYTES = 120_000
 
 #: The budget estimate's two assumptions (E5-R24, A5): a token is about four
 #: bytes of text, and a reviewer writes at most this much before max_turns
@@ -798,10 +811,13 @@ class Round1:
     reasons: dict = field(default_factory=dict)
 
 
-def review_prompt(lens, *, bead, base, head, diff_path, brief_text=None) -> str:
+def review_prompt(lens, *, bead, base, head, diff_path, brief_path=None) -> str:
     """The reviewer's prompt. The lens body comes last: it ends with the
     output contract, so the contract is the prompt's last section. The lens
-    files say "the diff in your brief", so the diff file is named as that."""
+    files say "the diff in your brief", so the diff file is named as that.
+    The bead's brief, when there is one, is named by its path in the clone
+    (`brief_path`, write_review_brief), not embedded: the prompt is one argv
+    word, bounded by MAX_PROMPT_BYTES."""
     parts = [
         f"Round 1 review of bead {bead}, lens {lens.name}.",
         f"Your working directory is a clone of HEAD {head}. You have the tools Read, Grep "
@@ -812,8 +828,9 @@ def review_prompt(lens, *, bead, base, head, diff_path, brief_text=None) -> str:
         f"The diff in your brief is the file `{diff_path}`, relative to your working "
         "directory (function context, no colour). Read it in chunks.",
     ]
-    if brief_text:
-        parts.append(f"Bead brief:\n{brief_text}")
+    if brief_path:
+        parts.append(f"The bead's brief is the file `{brief_path}`, relative to your "
+                     "working directory. Read it before the diff.")
     parts.append(f"Focus: {lens.name} only \u2014 do not comment on other dimensions.")
     parts.append(lens.body)
     return "\n\n".join(parts)
@@ -830,13 +847,37 @@ def write_review_diff(clone_path, base: str, head: str):
     return REVIEW_DIFF_PATH, len(diff)
 
 
+def write_review_brief(clone_path, text: str):
+    """Write the bead's brief into the review clone at REVIEW_BRIEF_PATH,
+    beside the diff, before any reviewer starts; returns (that relative
+    path, its size in bytes)."""
+    data = text.encode("utf-8")
+    target = Path(clone_path) / REVIEW_BRIEF_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return REVIEW_BRIEF_PATH, len(data)
+
+
+def oversized_prompt(dispatches):
+    """A refusal sentence when any dispatch's prompt is over MAX_PROMPT_BYTES
+    in UTF-8, else None. The caller runs this before anything is dispatched."""
+    over = [(d.lens.name, len(d.prompt.encode("utf-8"))) for d in dispatches
+            if len(d.prompt.encode("utf-8")) > MAX_PROMPT_BYTES]
+    if not over:
+        return None
+    sizes = ", ".join(f"{name} {size} bytes" for name, size in over)
+    return (f"the reviewer prompt is over the {MAX_PROMPT_BYTES}-byte bound ({sizes}), so "
+            "it could not be passed as one argument; nothing was dispatched")
+
+
 def estimate_round1(dispatches, diff_bytes, prices, *, output_allowance_tokens=OUTPUT_ALLOWANCE,
                     chars_per_token=CHARS_PER_TOKEN) -> RoundEstimate:
     """What round 1 will cost, per lens, priced before any dispatch (E5-R24,
-    assumption A5): each reviewer reads its prompt and the diff (bytes over
-    `chars_per_token`) and writes `output_allowance_tokens`. It prices ONE
-    attempt per lens: a retry (R5-R9) can add up to one more attempt's spend
-    per lens, which the pre-check does not count.
+    assumption A5): each reviewer reads its prompt and the files it is given
+    (`diff_bytes`: the diff's bytes plus the brief file's, which the caller
+    adds; bytes over `chars_per_token`) and writes `output_allowance_tokens`.
+    It prices ONE attempt per lens: a retry (R5-R9) can add up to one more
+    attempt's spend per lens, which the pre-check does not count.
 
     This is an estimate and nothing more. It cannot stop a running round
     (max_turns and the timeout bound that), and it ignores the tokens of the
@@ -856,15 +897,19 @@ def _share(usd):
     return "<$0.0001" if 0 < usd < 0.0001 else f"${usd:.4f}"
 
 
-def check_budget(estimate, remaining_usd):
+def check_budget(estimate, remaining_usd, *, exhausted=None):
     """A refusal sentence when the estimate is over what remains, else None.
     The caller runs this before run_round1, so a refused round dispatches
-    nothing."""
+    nothing. `exhausted`, when given, says why nothing remains (the month
+    already at or over its ceiling) and replaces the remaining figure in
+    the sentence, which then never shows a negative amount."""
     if estimate.total_usd <= remaining_usd:
         return None
     shares = ", ".join(f"{name} {_share(usd)}" for name, usd in estimate.per_lens.items())
-    return (f"round 1 is estimated at ${estimate.total_usd:.2f} ({shares}), over the "
-            f"${remaining_usd:.2f} remaining; nothing was dispatched")
+    limit = (f"but {exhausted}" if exhausted
+             else f"over the ${max(remaining_usd, 0):.2f} remaining")
+    return (f"round 1 is estimated at ${estimate.total_usd:.2f} ({shares}), {limit}; "
+            "nothing was dispatched")
 
 
 def _attempt(call, dispatch, lens_name, floor, blocking):
@@ -873,24 +918,49 @@ def _attempt(call, dispatch, lens_name, floor, blocking):
     A call that raises (a refused sandbox, unusable hooks) is a failed
     attempt like any other, with run None: it takes the retry and then the
     UNAVAILABLE path, so one lens's crash never loses the other lenses'
-    results (R5-R9). KeyboardInterrupt and SystemExit are not Exceptions and
-    still propagate."""
+    results (R5-R9). So is any Exception raised while reading the reply
+    (run.failure(), run.report_text(), findings.parse_report: a reply
+    nested too deeply for `json` raises RecursionError), but its run is
+    kept, since the call started and may have spent: a payload that cannot
+    be read at all is kept as none (_unreadable_as_none), so the round's
+    totals read it as unreported, never as $0. KeyboardInterrupt and
+    SystemExit are not Exceptions and still propagate."""
     try:
         run = call(dispatch)
     except Exception as raised:
         return ({"report_text": None, "payload": None, "stderr_tail": "",
-                 "failure": f"raised {type(raised).__name__}: {raised}"}, None, None)
-    reason = run.failure()
-    text = run.report_text()
+                 "failure": _raised(raised)}, None, None)
     parsed = None
-    if reason is None:
-        try:
-            parsed = findings.parse_report(text, lens_name, floor, (), blocking)
-        except (findings.ReportError, ValueError) as bad:
-            reason = f"report: {bad}"
+    try:
+        reason = run.failure()
+        text = run.report_text()
+        if reason is None:
+            try:
+                parsed = findings.parse_report(text, lens_name, floor, (), blocking)
+            except (findings.ReportError, ValueError) as bad:
+                reason = f"report: {bad}"
+    except Exception as raised:
+        parsed, reason = None, _raised(raised)
+        run = _unreadable_as_none(run)
+        text = run.report_text()
     stderr = run.run.stderr or ""
     return ({"report_text": text, "payload": run.payload(), "stderr_tail": stderr[-STDERR_TAIL_CHARS:],
              "failure": reason}, parsed, run)
+
+
+def _raised(error) -> str:
+    return f"raised {type(error).__name__}: {error}"
+
+
+def _unreadable_as_none(run):
+    """`run`, or, when its payload cannot be read without raising, the same
+    run with no stdout, so every later accessor (the raw output, the token
+    and cost totals) sees no payload instead of raising again."""
+    try:
+        run.payload()
+    except Exception:
+        return fix_step.ReviewStepRun(replace(run.run, stdout=""), run.wall_clock_s)
+    return run
 
 
 #: The prompt-cache counts, which a call that used no cache may leave out.
@@ -1013,10 +1083,10 @@ def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_s
     (taken before that call started) is compared with the sandbox: git's
     own files, `.gitattributes` and any nested `.git` (verify_git_state),
     and every other work-tree path, ignored ones included, but for
-    REVIEW_DIFF_PATH (tree_changes). If anything changed, the findings
-    stand and `checkout_changed` names what (the first call that saw a
-    change; the reviewers share one clone, so which reviewer made it is
-    not known). Nothing outside the clone is checked.
+    REVIEW_DIFF_PATH and REVIEW_BRIEF_PATH (tree_changes). If anything
+    changed, the findings stand and `checkout_changed` names what (the
+    first call that saw a change; the reviewers share one clone, so which
+    reviewer made it is not known). Nothing outside the clone is checked.
 
     Stopping. Any BaseException reaching this thread (Terminated from
     termination.TerminationSignals, KeyboardInterrupt, or one a call
@@ -1087,7 +1157,7 @@ def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_s
         state = run.run.git_state
         moved = verify_git_state(state)
         parts = [f"{c.label} {c.change}" for c in moved]
-        named = {c.label for c in moved} | {REVIEW_DIFF_PATH}
+        named = {c.label for c in moved} | {REVIEW_DIFF_PATH, REVIEW_BRIEF_PATH}
         files = [p for p in tree_changes(state) if p not in named]
         if files:
             parts.append("work-tree path(s) added, removed or changed: " + ", ".join(files))
