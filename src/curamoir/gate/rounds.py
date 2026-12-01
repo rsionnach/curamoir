@@ -62,6 +62,7 @@ import math
 import os
 import re
 import signal
+import stat
 import threading
 import time
 import xml.etree.ElementTree as ElementTree
@@ -751,11 +752,18 @@ def _now() -> str:
 # ---- round 1 (R5-R2, R5-R3, R5-R9, E5-R24)
 
 #: Where the caller writes the change's diff, and the bead's brief when it
-#: has one, inside the review clone. The clone is throwaway and the files
+#: has one, inside the review clone: REVIEW_DIR at the clone's top, made
+#: fresh by write_review_diff. The clone is throwaway and the files
 #: untracked, so they are never committed. Each is a file, not prompt text:
-#: the prompt is one argv word (MAX_PROMPT_BYTES).
-REVIEW_DIFF_PATH = ".curamoir-review/change.diff"
-REVIEW_BRIEF_PATH = ".curamoir-review/brief.md"
+#: the prompt is one argv word (MAX_PROMPT_BYTES). The clone is HEAD's
+#: checkout, so a HEAD that tracks anything at or under REVIEW_DIR is
+#: refused before anything runs (gate_job._prepare), and the writers never
+#: follow a link or reuse a file that is already there (ReviewFileError).
+REVIEW_DIR = ".curamoir-review"
+REVIEW_DIFF_NAME = "change.diff"
+REVIEW_BRIEF_NAME = "brief.md"
+REVIEW_DIFF_PATH = f"{REVIEW_DIR}/{REVIEW_DIFF_NAME}"
+REVIEW_BRIEF_PATH = f"{REVIEW_DIR}/{REVIEW_BRIEF_NAME}"
 
 #: The largest prompt, in UTF-8 bytes, a reviewer is dispatched with.
 #: WHY: fix_step_argv passes the prompt as the single argv word after `-p`,
@@ -836,26 +844,100 @@ def review_prompt(lens, *, bead, base, head, diff_path, brief_path=None) -> str:
     return "\n\n".join(parts)
 
 
+class ReviewFileError(Exception):
+    """A review file could not be written into the review clone, with the
+    sentence saying why. Nothing was written outside the clone."""
+
+
 def write_review_diff(clone_path, base: str, head: str):
     """Write `git diff --function-context BASE HEAD` into the review clone at
-    REVIEW_DIFF_PATH; returns (that relative path, its size in bytes)."""
+    REVIEW_DIFF_PATH; returns (that relative path, its size in bytes).
+
+    It makes REVIEW_DIR itself, with os.mkdir and no exist_ok: anything
+    already at that path (a directory, a file, a symlink HEAD checked out)
+    is a ReviewFileError, and nothing is written. The file is made inside
+    the new directory through directory descriptors with O_EXCL and
+    O_NOFOLLOW, so no path component after the clone's root can be a link
+    (_open_review_dir)."""
     diff = git(clone_path, "diff", "--function-context", "--no-color", "--no-ext-diff",
                base, head, "--")
-    target = Path(clone_path) / REVIEW_DIFF_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(diff)
+    _write_review_file(clone_path, REVIEW_DIFF_NAME, diff, fresh=True)
     return REVIEW_DIFF_PATH, len(diff)
 
 
 def write_review_brief(clone_path, text: str):
     """Write the bead's brief into the review clone at REVIEW_BRIEF_PATH,
     beside the diff, before any reviewer starts; returns (that relative
-    path, its size in bytes)."""
+    path, its size in bytes).
+
+    REVIEW_DIR is the one write_review_diff made, opened without following
+    a link (a symlink there is a ReviewFileError); it is made here, as
+    write_review_diff makes it, when it is absent. A brief file already
+    there is a ReviewFileError, and nothing is written."""
     data = text.encode("utf-8")
-    target = Path(clone_path) / REVIEW_BRIEF_PATH
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
+    _write_review_file(clone_path, REVIEW_BRIEF_NAME, data, fresh=False)
     return REVIEW_BRIEF_PATH, len(data)
+
+
+def _write_review_file(clone_path, name: str, data: bytes, *, fresh: bool) -> None:
+    """Create REVIEW_DIR/`name` in the clone, holding `data`. `fresh`: the
+    directory must not exist yet. Every failure is a ReviewFileError."""
+    relative = f"{REVIEW_DIR}/{name}"
+    try:
+        with _open_review_dir(clone_path, fresh=fresh) as directory:
+            try:
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                             | os.O_CLOEXEC, 0o644, dir_fd=directory)
+            except FileExistsError as error:
+                raise ReviewFileError(
+                    f"{relative} is already in the review clone, so it was not overwritten "
+                    f"({error})") from error
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+    except ReviewFileError:
+        raise
+    except OSError as error:
+        raise ReviewFileError(f"{relative} could not be written into the review clone: "
+                              f"{error}") from error
+
+
+@contextlib.contextmanager
+def _open_review_dir(clone_path, *, fresh: bool):
+    """A descriptor on the clone's REVIEW_DIR. The clone's root must be a
+    real directory, not a link to one; the review directory is opened
+    relative to it with O_NOFOLLOW, so neither can lead out of the clone.
+    With `fresh` it is made here and may not exist before; without it, it
+    is made when absent and otherwise must be a real directory."""
+    root = Path(clone_path)
+    try:
+        mode = os.lstat(root).st_mode
+    except OSError as error:
+        raise ReviewFileError(f"the review clone {root} cannot be used: {error}") from error
+    if not stat.S_ISDIR(mode):
+        raise ReviewFileError(f"the review clone {root} is not a directory (a link or a file), "
+                              "so no review file was written")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    clone = os.open(root, flags)
+    try:
+        try:
+            os.mkdir(REVIEW_DIR, 0o755, dir_fd=clone)
+        except FileExistsError as error:
+            if fresh:
+                raise ReviewFileError(
+                    f"{REVIEW_DIR} is already in the review clone (HEAD put something there), "
+                    "so the gate did not write its review files into it") from error
+        try:
+            directory = os.open(REVIEW_DIR, flags, dir_fd=clone)
+        except OSError as error:
+            # ELOOP or ENOTDIR: a link or a file where the directory should be.
+            raise ReviewFileError(f"{REVIEW_DIR} in the review clone is not a directory of its "
+                                  f"own, so it was not written into ({error})") from error
+        try:
+            yield directory
+        finally:
+            os.close(directory)
+    finally:
+        os.close(clone)
 
 
 def oversized_prompt(dispatches):

@@ -54,7 +54,13 @@ otherwise be mixed with the old.
 **The brief and the diff are files** in the review clone
 (rounds.REVIEW_BRIEF_PATH, rounds.REVIEW_DIFF_PATH), written before any
 reviewer starts and named in the prompt, not embedded in it: the prompt is
-one argv word, which Linux caps at 128 KiB.
+one argv word, which Linux caps at 128 KiB. The clone is HEAD's checkout, so
+a HEAD whose tree has anything at or under rounds.REVIEW_DIR (a symlink
+there would send the writes outside the clone) is refused in ``_prepare``,
+read from git's objects, before anything runs and with no record. As a
+second layer the writers make the directory fresh and each file with
+O_EXCL and O_NOFOLLOW (rounds.ReviewFileError); a failure there ends the
+run FAILED before any reviewer starts.
 
 **The budget pre-check follows ``budget.on_ceiling``** as the job's budget
 guard does (``_remaining``). With ``pause`` round 1 may spend the per-run
@@ -208,6 +214,16 @@ def _prepare(repo, run, state, *, bead, base, head, brief):
         except GitGuardError as error:
             _refuse(run, state, Reason.SANDBOX, f"--{name} {value!r} does not name a commit "
                                                 f"here ({error})")
+    try:
+        tracked = _tracked_review_paths(repo, state["head"])
+    except GitGuardError as error:
+        _refuse(run, state, Reason.GUARD_ERROR, f"HEAD's tree cannot be read to check "
+                                                f"{rounds.REVIEW_DIR}/: {error}")
+    if tracked:
+        _refuse(run, state, Reason.GUARD_ERROR,
+                f"HEAD tracks {', '.join(tracked)}, and the gate writes its review files at "
+                f"{rounds.REVIEW_DIR}/ in its clone of HEAD; it will not overwrite a tracked "
+                "path, so nothing was run")
     brief_text = None
     if brief is not None:
         try:
@@ -269,6 +285,17 @@ def _prepare(repo, run, state, *, bead, base, head, brief):
                 f"{recovery}")
     return {"config": config, "prices": prices, "brief": brief_text, "path": path,
             "dispatches": dispatches}
+
+
+def _tracked_review_paths(repo, head: str) -> list:
+    """What HEAD's tree holds at or under rounds.REVIEW_DIR, read from git's
+    objects and never the work tree: a symlink, a file or a directory there
+    would be checked out into the review clone where the review files go
+    (module docstring, "The brief and the diff are files"). GitGuardError
+    when the tree cannot be read."""
+    out = git(repo, "ls-tree", "-r", "-t", "--name-only", "-z", "--full-tree", head,
+              "--", rounds.REVIEW_DIR)
+    return [name.decode("utf-8", "backslashreplace") for name in out.split(b"\0") if name]
 
 
 def _exists(path: Path) -> bool:
@@ -431,6 +458,11 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
         _, given_bytes = rounds.write_review_diff(review.path, base, head)
         if settings["brief"]:
             given_bytes += rounds.write_review_brief(review.path, settings["brief"])[1]
+    except rounds.ReviewFileError as error:
+        # _prepare refused a HEAD that tracks the review directory, so this
+        # is the second layer: nothing was written, and no reviewer starts.
+        _fail(run, state, f"round 1's review files were not written: {error}; no reviewer "
+                          "was dispatched")
     except (worktrees.WorktreeError, GitGuardError, OSError) as error:
         _fail(run, state, f"round 1's clone could not be made: {error}")
     # Built (and size-checked) in _prepare, naming the files written above.

@@ -595,6 +595,73 @@ def test_a_prompt_over_the_argv_bound_is_refused_before_anything_runs(
     assert not (repo / ".curamoir" / "state" / "r5").exists()
 
 
+def plant_review_links(repo, outside, *, whole_directory):
+    """Commit, on top of HEAD, `.curamoir-review` tracked as a symlink to the
+    directory `outside` (`whole_directory`), or `.curamoir-review/brief.md`
+    and `.curamoir-review/change.diff` as symlinks to files in it, each
+    holding ORIGINAL. Returns those outside files (cm-8ap.29 edge-cases
+    5cfb3d0e06a82ff4: the gate wrote through them, outside the clone)."""
+    outside.mkdir()
+    victims = [outside / rounds.REVIEW_BRIEF_NAME, outside / rounds.REVIEW_DIFF_NAME]
+    for victim in victims:
+        victim.write_text("ORIGINAL\n", encoding="utf-8")
+    planted = repo / rounds.REVIEW_DIR
+    if whole_directory:
+        planted.symlink_to(outside, target_is_directory=True)
+    else:
+        planted.mkdir()
+        for victim in victims:
+            (planted / victim.name).symlink_to(victim)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "plant the review files")
+    return victims
+
+
+@pytest.mark.parametrize("whole_directory", [False, True], ids=["files", "directory"])
+def test_a_head_that_tracks_the_review_directory_is_refused_before_anything_runs(
+        repo, capsys, reviewers, sandbox, tmp_path, whole_directory):
+    victims = plant_review_links(repo, tmp_path / "outside", whole_directory=whole_directory)
+    brief = tmp_path / "brief.md"
+    brief.write_text("PLANTED BRIEF\n", encoding="utf-8")
+
+    code, line, _ = gate(repo, capsys, "--brief", str(brief), base="HEAD~2")
+
+    assert code == runner.EXIT_REFUSED and line["state"] == "REFUSED"
+    assert f"HEAD tracks {rounds.REVIEW_DIR}" in line["reason"]
+    assert "will not overwrite a tracked path" in line["reason"]
+    assert sandbox.wrapped == [] and sandbox.self_tests == [] and calls(reviewers) == []
+    assert not (repo / ".curamoir" / "state" / "r5").exists()
+    assert [v.read_text(encoding="utf-8") for v in victims] == ["ORIGINAL\n"] * 2
+
+
+@needs_ast_grep
+@pytest.mark.parametrize("whole_directory", [False, True], ids=["files", "directory"])
+def test_review_files_that_would_follow_a_link_fail_the_run_before_any_reviewer(
+        repo, capsys, reviewers, sandbox, tmp_path, monkeypatch, whole_directory):
+    """The second layer: with the HEAD check out of the way, the writers
+    themselves refuse the planted directory, and nothing outside is written."""
+    victims = plant_review_links(repo, tmp_path / "outside", whole_directory=whole_directory)
+    monkeypatch.setattr(gate_job, "_tracked_review_paths", lambda repo, head: [])
+    brief = tmp_path / "brief.md"
+    brief.write_text("PLANTED BRIEF\n", encoding="utf-8")
+
+    code, line, _ = gate(repo, capsys, "--brief", str(brief), base="HEAD~2")
+
+    assert code == runner.EXIT_FAILURE and line["state"] == "FAILED", line
+    assert "review files were not written" in line["reason"]
+    assert f"{rounds.REVIEW_DIR} is already in the review clone" in line["reason"]
+    assert calls(reviewers) == []
+    assert [v.read_text(encoding="utf-8") for v in victims] == ["ORIGINAL\n"] * 2
+
+
+def test_a_file_whose_name_only_starts_like_the_review_directory_is_not_refused(repo):
+    (repo / f"{rounds.REVIEW_DIR}-notes").write_text("x\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "notes")
+
+    assert gate_job._tracked_review_paths(repo, _git(repo, "rev-parse", "HEAD")) == []
+
+
 @needs_ast_grep
 def test_a_brief_over_the_single_argument_limit_reaches_every_reviewer_as_a_file(
         repo, capsys, reviewers, sandbox, tmp_path):

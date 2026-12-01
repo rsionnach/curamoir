@@ -183,6 +183,107 @@ def test_write_review_brief_writes_the_brief_beside_the_diff_in_the_clone(tmp_pa
     assert size == len(text.encode("utf-8"))
 
 
+# ---- the review files never leave the clone (cm-8ap.29 edge-cases 5cfb3d0e06a82ff4)
+
+@pytest.fixture
+def outside(tmp_path):
+    """A directory beside the clone holding the files a planted link would
+    reach, each ORIGINAL."""
+    directory = tmp_path / "outside"
+    directory.mkdir()
+    for name in (rounds.REVIEW_DIFF_NAME, rounds.REVIEW_BRIEF_NAME):
+        (directory / name).write_text("ORIGINAL\n", encoding="utf-8")
+    return directory
+
+
+@pytest.fixture
+def clone(tmp_path, monkeypatch):
+    """An empty clone directory; the diff writer's git call is stubbed."""
+    monkeypatch.setattr(rounds, "git", lambda *args, **kwargs: b"DIFF\n")
+    directory = tmp_path / "clone"
+    directory.mkdir()
+    return directory
+
+
+def untouched(outside):
+    return sorted((p.name, p.read_text(encoding="utf-8")) for p in outside.iterdir()) == [
+        (rounds.REVIEW_BRIEF_NAME, "ORIGINAL\n"), (rounds.REVIEW_DIFF_NAME, "ORIGINAL\n")]
+
+
+def plant(clone, outside, how):
+    review = clone / rounds.REVIEW_DIR
+    if how == "directory":
+        review.mkdir()
+    elif how == "file":
+        review.write_text("tracked\n", encoding="utf-8")
+    elif how == "symlinked directory":
+        review.symlink_to(outside, target_is_directory=True)
+    elif how == "symlinked files":
+        review.mkdir()
+        for name in (rounds.REVIEW_DIFF_NAME, rounds.REVIEW_BRIEF_NAME):
+            (review / name).symlink_to(outside / name)
+    elif how == "plain files":
+        review.mkdir()
+        for name in (rounds.REVIEW_DIFF_NAME, rounds.REVIEW_BRIEF_NAME):
+            (review / name).write_text("tracked\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("how", ["directory", "file", "symlinked directory", "symlinked files"])
+def test_the_diff_writer_refuses_anything_already_at_the_review_directory(clone, outside, how):
+    plant(clone, outside, how)
+
+    with pytest.raises(rounds.ReviewFileError, match="already in the review clone"):
+        write_review_diff(clone, BASE, HEAD)
+
+    assert untouched(outside)
+
+
+@pytest.mark.parametrize("how", ["file", "symlinked directory"])
+def test_the_brief_writer_refuses_a_review_directory_that_is_not_a_directory(
+        clone, outside, how):
+    plant(clone, outside, how)
+
+    with pytest.raises(rounds.ReviewFileError, match="not a directory of its own"):
+        write_review_brief(clone, "PLANTED BRIEF\n")
+
+    assert untouched(outside)
+
+
+@pytest.mark.parametrize("how", ["symlinked files", "plain files"])
+def test_the_brief_writer_refuses_a_brief_file_already_there(clone, outside, how):
+    plant(clone, outside, how)
+
+    with pytest.raises(rounds.ReviewFileError, match="not overwritten"):
+        write_review_brief(clone, "PLANTED BRIEF\n")
+
+    assert untouched(outside)
+    planted = clone / REVIEW_BRIEF_PATH
+    assert planted.is_symlink() if how == "symlinked files" else \
+        planted.read_text(encoding="utf-8") == "tracked\n"
+
+
+def test_a_clone_path_that_is_a_link_is_refused(clone, outside, tmp_path):
+    link = tmp_path / "link"
+    link.symlink_to(outside, target_is_directory=True)
+
+    for write in (lambda: write_review_diff(link, BASE, HEAD),
+                  lambda: write_review_brief(link, "PLANTED BRIEF\n")):
+        with pytest.raises(rounds.ReviewFileError, match="is not a directory"):
+            write()
+
+    assert untouched(outside) and not (outside / rounds.REVIEW_DIR).exists()
+
+
+def test_the_diff_then_the_brief_share_the_fresh_review_directory(clone):
+    write_review_diff(clone, BASE, HEAD)
+    write_review_brief(clone, "Add the limit.\n")
+
+    review = clone / rounds.REVIEW_DIR
+    assert sorted(p.name for p in review.iterdir()) == [rounds.REVIEW_BRIEF_NAME,
+                                                        rounds.REVIEW_DIFF_NAME]
+    assert (review / rounds.REVIEW_DIFF_NAME).read_bytes() == b"DIFF\n"
+
+
 def test_a_brief_of_any_size_leaves_the_prompt_under_the_argv_bound():
     """The brief is a file, so a brief over Linux's 128 KiB argument limit
     does not reach the prompt at all."""

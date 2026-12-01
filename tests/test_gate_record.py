@@ -86,6 +86,25 @@ def test_a_bead_id_that_is_not_one_path_component_is_refused(repo, bead):
         record.record_path(repo, bead)
 
 
+def test_the_bead_id_runs_is_refused_because_the_mutation_job_keeps_its_records_there(repo):
+    """cm-8ap.29 edge-cases ac3cc82d5348b55b: a bead named ``runs`` would share
+    mutations_job.RECORD_DIR, and the gate's recovery would tell the user to
+    remove the mutation runs' records."""
+    with pytest.raises(RecordError, match="mutations_job's run records"):
+        record.record_path(repo, "runs")
+    with pytest.raises(RecordError):
+        record.start(repo, "runs", repo_name="curamoir", branch="b", base=_head(repo),
+                     head=_head(repo))
+    assert not (repo / ".curamoir" / "state" / "r5" / "runs").exists()
+
+
+def test_the_reserved_name_is_the_mutation_jobs_record_directory():
+    from curamoir import mutations_job
+
+    assert (*record.RECORD_DIR, "runs") == mutations_job.RECORD_DIR
+    assert set(record.RESERVED) == {"runs"}
+
+
 def test_starting_over_an_existing_record_refuses_unless_told_to_replace(repo):
     _start(repo)
     record.append_round(repo, "cm-x.1", _round(repo, 1))
