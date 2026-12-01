@@ -23,6 +23,7 @@ import datetime
 import json
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -63,9 +64,13 @@ def _git(repo, *args):
                           text=True).stdout.strip()
 
 
-def gate_config(*, steps=None, suite=PYTEST, accepted=()):
+def gate_config(*, steps=None, suite=PYTEST, accepted=(), tiers=None):
     steps = {"check": f"{sys.executable} -c pass"} if steps is None else steps
-    lines = ["", "gate:", "  round0:", "    steps:"]
+    lines = ["", "gate:"]
+    if tiers is not None:
+        lines += ["  tiers:"] + [f"    {lens}:\n      review: {tier}"
+                                 for lens, tier in tiers.items()]
+    lines += ["  round0:", "    steps:"]
     lines += [f"      {name}: {json.dumps(command)}" for name, command in steps.items()]
     lines += [f"    accepted_skips: {json.dumps(list(accepted))}"]
     lines += [f"    suite: {json.dumps(suite)}", "    timeout_seconds: 120",
@@ -97,16 +102,26 @@ def repo(tmp_path):
     return root
 
 
-def configure(root, *, steps=None, suite=PYTEST, per_run=None, accepted=()):
-    """Write the gate block (and, with `per_run`, a planted per-run ceiling)
-    into the scaffolded config."""
+def configure(root, *, steps=None, suite=PYTEST, per_run=None, accepted=(), tiers=None,
+              models=None):
+    """Write the gate block (and, with `per_run`, a planted per-run ceiling;
+    with `tiers`, gate.tiers' review tier per lens; with `models`, the
+    models block's ids by tier) into the scaffolded config."""
     path = root / ".curamoir" / "curamoir.yaml"
     text = path.read_text(encoding="utf-8").split("\ngate:\n")[0]
-    text += gate_config(steps=steps, suite=suite, accepted=accepted)
+    text += gate_config(steps=steps, suite=suite, accepted=accepted, tiers=tiers)
+    for tier, model in (models or {}).items():
+        line = f"  {tier}: {SCAFFOLD_MODELS[tier]}\n"
+        assert line in text
+        text = text.replace(line, f"  {tier}: {model}\n")
     if per_run is not None:
         assert "per_run_ceiling_usd: 2\n" in text
         text = text.replace("per_run_ceiling_usd: 2\n", f"per_run_ceiling_usd: {per_run}\n")
     path.write_text(text, encoding="utf-8")
+
+
+#: The scaffolded models block (scaffold.init_repo), which budget.prices prices.
+SCAFFOLD_MODELS = {"cheap": "claude-sonnet-5", "deep": "claude-opus-5"}
 
 
 def finding(lens):
@@ -115,16 +130,29 @@ def finding(lens):
             "verification_level": "walked"}
 
 
-def payloads(no_usage=(), no_cache=()):
+CACHE_COUNTS = ("cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def payloads(no_usage=(), null_cache=(), no_cache=()):
+    """The four reviewers' payloads: `no_usage` lenses report no usage
+    object, `null_cache` ones null both cache counts, `no_cache` ones leave
+    both cache keys out."""
     found = {}
     for lens in ("correctness", "edge_cases", "provenance", "clarity"):
         items = [finding(lens)] if lens == "correctness" else []
         payload = claude_payloads.success(f"Read it.\n\nR5-FINDINGS: {json.dumps(items)}\n")
         if lens in no_usage:
             del payload["usage"]
+        # Source: https://docs.claude.com/en/api/messages ("usage"), cache counts nullable.
+        # There cache_creation_input_tokens and cache_read_input_tokens are each
+        # "integer or null": null_cache sets them to null, the documented shape;
+        # no_cache leaves both keys out, read under the same rule (a count not
+        # given is no count), as its own case.
+        if lens in null_cache:
+            payload["usage"].update(dict.fromkeys(CACHE_COUNTS))
         if lens in no_cache:
-            del payload["usage"]["cache_creation_input_tokens"]
-            del payload["usage"]["cache_read_input_tokens"]
+            for name in CACHE_COUNTS:
+                del payload["usage"][name]
         found[lens] = payload
     return found
 
@@ -133,19 +161,31 @@ def payloads(no_usage=(), no_cache=()):
 def reviewers(tmp_path, monkeypatch):
     """Point gate_job.CLAUDE at a stand-in answering by the lens its prompt
     names: `.marker` is the file each call appends a JSON line to (with the
-    brief file's text, or None, and whether the prompt names that file),
-    and `.install(results)` replaces the answers."""
+    brief file's text, or None, whether the prompt names that file, and the
+    call's start and end in epoch seconds), and `.install(results)` replaces
+    the answers."""
     marker = tmp_path / "calls.jsonl"
 
-    def install(results):
+    def install(results, hold=0, stray=None):
+        """`hold`: seconds each call sleeps, its payload's duration_ms then
+        the time the call itself measured. `stray`: a file each call writes
+        into its working directory (the review clone)."""
         script = tmp_path / "bin" / "reviewer"
         script.parent.mkdir(parents=True, exist_ok=True)
         script.write_text(
             f"#!{sys.executable}\n"
-            "import json, os, sys\n"
+            "import json, os, sys, time\n"
+            "started = time.time()\n"
             f"results = {results!r}\n"
             "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
             "lens = prompt.split('lens ')[1].split('.')[0]\n"
+            f"time.sleep({hold!r})\n"
+            f"if {stray!r} is not None:\n"
+            f"    open({stray!r}, 'w', encoding='utf-8').write(lens + '\\n')\n"
+            "payload = dict(results[lens])\n"
+            "ended = time.time()\n"
+            f"if {hold!r}:\n"
+            "    payload['duration_ms'] = int((ended - started) * 1000)\n"
             "brief = None\n"
             "if os.path.isfile('.curamoir-review/brief.md'):\n"
             "    brief = open('.curamoir-review/brief.md', encoding='utf-8').read()\n"
@@ -153,8 +193,9 @@ def reviewers(tmp_path, monkeypatch):
             "    out.write(json.dumps({'lens': lens, 'brief': brief,\n"
             "        'brief_named': '`.curamoir-review/brief.md`' in prompt,\n"
             "        'diff': os.path.isfile('.curamoir-review/change.diff'),\n"
-            "        'model': sys.argv[sys.argv.index('--model') + 1]}) + '\\n')\n"
-            "print(json.dumps(results[lens]))\n", encoding="utf-8")
+            "        'model': sys.argv[sys.argv.index('--model') + 1],\n"
+            "        'started': started, 'ended': ended}) + '\\n')\n"
+            "print(json.dumps(payload))\n", encoding="utf-8")
         script.chmod(0o755)
         monkeypatch.setattr(gate_job, "CLAUDE", str(script))
 
@@ -326,6 +367,8 @@ def test_a_clean_run_records_both_rounds_and_the_raw_output_and_exits_0(
     brief.write_text("Add the limit.\n", encoding="utf-8")
     before = status(repo)
     base, head = _git(repo, "rev-parse", "HEAD~1"), _git(repo, "rev-parse", "HEAD")
+    # Each reviewer takes a second and reports the time it measured.
+    reviewers.install(payloads(), hold=1.0)
 
     code, line, err = gate(repo, capsys, "--branch", "feature", "--brief", str(brief))
 
@@ -346,6 +389,12 @@ def test_a_clean_run_records_both_rounds_and_the_raw_output_and_exits_0(
                                 "cache_read_input_tokens": 0}
     assert round1["cost_usd"] == pytest.approx(0.08) and round1["estimate_usd"] > 0
     assert "ran 'gate': success" in err
+    # The four calls overlapped, so the round's wall clock is under the sum of
+    # the lenses' durations: the spec's acceptance comparison.
+    made = calls(reviewers)
+    assert max(c["started"] for c in made) < min(c["ended"] for c in made)
+    assert round1["sum_duration_s"] >= 4.0
+    assert round1["wall_clock_s"] < round1["sum_duration_s"]
 
     saved = record_of(repo)
     assert (saved["branch"], saved["base"], saved["head"]) == ("feature", base, head)
@@ -359,7 +408,6 @@ def test_a_clean_run_records_both_rounds_and_the_raw_output_and_exits_0(
         for kind in ("report.md", "payload.json"))
     assert "R5-FINDINGS" in (raw / "correctness-1.report.md").read_text(encoding="utf-8")
 
-    made = calls(reviewers)
     assert sorted(c["lens"] for c in made) == ["clarity", "correctness", "edge_cases",
                                                "provenance"]
     assert all(c["brief"] == "Add the limit.\n" and c["brief_named"] and c["diff"]
@@ -379,6 +427,52 @@ def test_a_clean_run_records_both_rounds_and_the_raw_output_and_exits_0(
 
 
 @needs_ast_grep
+def test_without_branch_the_record_names_the_checkouts_branch(repo, capsys, reviewers,
+                                                              sandbox):
+    code, line, _ = gate(repo, capsys)
+
+    assert code == runner.EXIT_SUCCESS and line["state"] == "REVIEWED"
+    assert record_of(repo)["branch"] == "main"
+
+
+@needs_ast_grep
+def test_a_reviewer_that_changes_its_checkout_is_named_on_the_state_and_ledger_lines(
+        repo, capsys, reviewers, sandbox):
+    reviewers.install(payloads(), stray="stray.txt")
+
+    code, line, _ = gate(repo, capsys)
+
+    assert code == runner.EXIT_SUCCESS and line["state"] == "REVIEWED"
+    changed = line["round1"]["checkout_changed"]
+    assert "stray.txt" in changed
+    (ledger,) = gate_lines(repo)
+    assert ledger["outcome"] == "success"
+    assert ledger["message"].endswith(f"; a reviewer changed its checkout ({changed})")
+
+
+@needs_ast_grep
+def test_a_crash_after_the_round_was_reviewed_reports_failed_not_reviewed(
+        repo, capsys, reviewers, sandbox, monkeypatch):
+    """The state line never says REVIEWED for a run that then crashed (here
+    on leaving the run directory, with a non-clean-up error)."""
+    real = worktrees.RunWorktrees.__exit__
+
+    def crash_on_leaving(self, *exc):
+        real(self, *exc)
+        raise RuntimeError("the run directory exploded")
+
+    monkeypatch.setattr(worktrees.RunWorktrees, "__exit__", crash_on_leaving)
+
+    code, line, _ = gate(repo, capsys)
+
+    assert code == runner.EXIT_FAILURE
+    assert line["state"] == "FAILED" and line["verdict"] is None
+    assert line["reason"] == "RuntimeError: the run directory exploded"
+    assert line["round1"]["fix_list"] == 1  # round 1 had run
+    assert len(calls(reviewers)) == 4
+
+
+@needs_ast_grep
 def test_a_reviewer_that_reported_no_usage_makes_the_counts_unrecorded(
         repo, capsys, reviewers, sandbox):
     reviewers.install(payloads(no_usage=("clarity",)))
@@ -393,9 +487,10 @@ def test_a_reviewer_that_reported_no_usage_makes_the_counts_unrecorded(
 
 
 @needs_ast_grep
+@pytest.mark.parametrize("shape", ["null_cache", "no_cache"])
 def test_a_reviewer_whose_usage_omits_the_cache_counts_is_recorded_as_the_sweep_records_it(
-        repo, capsys, reviewers, sandbox):
-    reviewers.install(payloads(no_cache=("clarity", "provenance")))
+        repo, capsys, reviewers, sandbox, shape):
+    reviewers.install(payloads(**{shape: ("clarity", "provenance")}))
 
     code, line, _ = gate(repo, capsys)
 
@@ -474,6 +569,28 @@ def test_an_over_budget_round_is_refused_with_the_budget_verdict_before_any_disp
     code, line, _ = gate(repo, capsys)
     assert code == runner.EXIT_REFUSED and line["reason"] == RECORD_EXISTS
     assert record_of(repo) == saved
+
+
+@pytest.mark.parametrize(("tiers", "models", "unpriced"), [
+    # No lens reviews on the deep tier, so only the price check names models.deep.
+    (dict.fromkeys(("correctness", "edge_cases", "provenance", "clarity"), "cheap"),
+     {"deep": "mystery-deep"}, "mystery-deep"),
+    (None, {"cheap": "mystery-cheap"}, "mystery-cheap"),
+], ids=["deep", "a-lens-tier"])
+def test_an_unpriced_model_is_a_budget_refusal_before_anything_runs(
+        repo, capsys, reviewers, sandbox, tiers, models, unpriced):
+    configure(repo, tiers=tiers, models=models)
+
+    code, line, err = gate(repo, capsys)
+
+    assert code == runner.EXIT_REFUSED and "refused (budget)" in err
+    assert line["state"] == "REFUSED" and line["record"] is None
+    assert line["reason"] == (f"model {unpriced!r} is not in budget.prices, so round 1 cannot "
+                              "be priced before it runs")
+    assert not (repo / ".curamoir" / "state" / "r5" / BEAD).exists()
+    assert sandbox.wrapped == [] and sandbox.self_tests == [] and calls(reviewers) == []
+    (ledger,) = gate_lines(repo)
+    assert (ledger["outcome"], ledger["reason"]) == ("refused", "budget")
 
 
 def test_no_os_sandbox_refuses_and_runs_nothing(repo, capsys, reviewers, monkeypatch):
@@ -799,6 +916,20 @@ def test_a_month_under_its_ceiling_by_more_than_a_run_leaves_the_per_run_ceiling
     assert remaining(repo, "pause") == ((2, None), [])
 
 
+@pytest.mark.parametrize("on_ceiling", ["pause", "warn"])
+def test_a_month_that_cannot_be_totalled_leaves_the_per_run_ceiling(repo, on_ceiling):
+    """A ledger line naming a model budget.prices does not price: the month
+    cannot be totalled (budget.UnknownModel), so only the per-run ceiling
+    bounds round 1, with no notice."""
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    repo_ledger(repo).record(kind="job", job="sweep", reason=None, message="earlier",
+                             run_id="a1b2c3d4e5f6", outcome="success", started=now, ended=now,
+                             at=now, model="mystery-model", input_tokens=10,
+                             output_tokens=10)
+
+    assert remaining(repo, on_ceiling) == ((2, None), [])
+
+
 def test_one_raw_file_that_cannot_be_encoded_does_not_stop_the_others(tmp_path):
     """A lone surrogate (a JSON \\ud800 escape in a reviewer's reply) is
     written escaped, and a file that still cannot be written is one notice
@@ -961,6 +1092,27 @@ def test_a_started_call_with_no_payload_is_unrecorded_not_free():
 
     assert gate_job.ledger_fields(result, "claude-opus-5") == {
         "input_tokens": "unrecorded", "output_tokens": "unrecorded", "model": "claude-opus-5"}
+
+
+@needs_ast_grep
+def test_round_0_reads_the_suites_junit_from_a_scratch_directory_with_a_space(
+        repo, capsys, reviewers, sandbox, tmp_path, monkeypatch):
+    """Each step's scratch directory (and so the JUnit file in it) is made
+    under the temporary directory; one whose path holds a space must still
+    reach pytest as one --junitxml argument, so the run checks see the
+    changed test."""
+    spaced = tmp_path / "temp dir"
+    spaced.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(spaced))
+
+    code, line, err = gate(repo, capsys)
+
+    assert code == runner.EXIT_SUCCESS, err
+    # No finding: the JUnit XML was read and the changed test_api is in it.
+    assert line["round0"] == {"passed": True, "failed_steps": [], "findings": 0}
+    (suite,) = [s for s in record_of(repo)["rounds"][0]["preflight"]["steps"]
+                if s["name"] == "suite"]
+    assert suite["exit"] == 0
 
 
 def test_the_suite_steps_junit_and_rootdir_survive_a_space_in_the_path(tmp_path):

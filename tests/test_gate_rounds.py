@@ -524,6 +524,40 @@ def test_a_skip_for_any_other_reason_stays_critical(repo, accepted):
 
 
 @needs_ast_grep
+def test_an_accepted_reason_covering_only_some_runs_of_a_test_leaves_it_critical(repo):
+    """A parametrised test is one node with a run per param: one param
+    skipped for the accepted reason and the other for another reason is a
+    skip nobody accepted, so the node stays CRITICAL (an acceptance never
+    grows to cover a skip nobody read; cm-8ap.29 provenance #1)."""
+    base = _git(repo, "rev-parse", "HEAD")
+    commit(repo, {"tests/test_old.py": f"""\
+        import pytest
+
+        def test_old():
+            assert True
+
+        @pytest.mark.skip(reason="skipped before this change")
+        def test_old_skipped():
+            pass
+
+        @pytest.mark.parametrize("case", [
+            pytest.param(1, marks=pytest.mark.skipif(True, reason={ACCEPTED!r})),
+            pytest.param(2, marks=pytest.mark.skipif(True, reason="not accepted")),
+        ])
+        def test_partly_accepted(case):
+            assert case
+    """}, "a test skipped for two reasons")
+
+    result = round0(repo, base, accepted_skips=(ACCEPTED,))
+
+    assert [(f["severity"], f["path"], f["claim"]) for f in result.findings] == [
+        ("CRITICAL", "tests/test_old.py", "tests/test_old.py::test_partly_accepted was "
+                     "skipped in the full suite's run, so the change to it was not tested")]
+    assert "not accepted" in result.findings[0]["evidence"]
+    assert not result.passed
+
+
+@needs_ast_grep
 def test_a_whole_module_skipped_for_an_accepted_reason_is_minor_but_its_guard_hit_blocks(repo):
     base = _git(repo, "rev-parse", "HEAD")
     commit(repo, {"tests/test_old.py": """\

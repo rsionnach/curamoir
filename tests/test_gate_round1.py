@@ -353,20 +353,29 @@ def test_check_budget_refuses_an_over_budget_round_naming_both_figures_and_each_
     assert check_budget(estimate, 100.0) is None
 
 
-def test_an_over_budget_round_dispatches_nothing_when_the_documented_order_is_followed():
-    seam = Seam(clean_plan())
+def test_check_budget_refuses_an_estimate_over_the_remainder_and_passes_one_under_it():
+    """check_budget alone: the same estimate is refused under a small
+    remainder and passed under a large one. The order (check_budget before
+    any dispatch) is the gate job's, pinned at the job level by
+    tests/test_gate_job.py's
+    test_an_over_budget_round_is_refused_with_the_budget_verdict_before_any_dispatch."""
+    estimate = estimate_round1(dispatches(), 10_000, PRICES)
+    assert 0.50 < estimate.total_usd < 500.0
 
-    def gate(remaining):
-        estimate = estimate_round1(dispatches(), 10_000, PRICES)
-        refusal = check_budget(estimate, remaining)
-        if refusal:
-            return refusal, None
-        return None, run(seam)
+    refusal = check_budget(estimate, 0.50)
 
-    refusal, result = gate(0.50)
+    assert refusal is not None and refusal.endswith("over the $0.50 remaining; nothing was "
+                                                    "dispatched")
+    assert check_budget(estimate, 500.0) is None
 
-    assert refusal and result is None and seam.calls == []
-    assert gate(500.0)[0] is None and len(seam.calls) == 4
+
+def test_a_share_under_a_hundredth_of_a_cent_never_reads_as_zero():
+    estimate = rounds.RoundEstimate({"correctness": 2.0, "clarity": 0.00004}, 2.00004)
+
+    refusal = check_budget(estimate, 1.00)
+
+    assert refusal == ("round 1 is estimated at $2.00 (correctness $2.0000, clarity <$0.0001), "
+                       "over the $1.00 remaining; nothing was dispatched")
 
 
 # ---- the round

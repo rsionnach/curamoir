@@ -247,7 +247,18 @@ def test_a_file_with_crlf_line_endings_loads(tmp_path):
     plant(tmp_path, "clarity", edit=lambda text: text.replace("\n", "\r\n"))
     assert b"\r\n" in (tmp_path / "clarity.md").read_bytes()
 
-    assert lenses.load("clarity", tmp_path).tier == "cheap"
+    loaded = lenses.load("clarity", tmp_path)
+    assert loaded == lenses.load("clarity")  # the same header fields and the same body
+
+
+def test_split_makes_crlf_line_endings_lf_itself():
+    """_split's own promise (its docstring), not load()'s: Path.read_text
+    already turns CRLF into LF, so through load() this normalisation is
+    never what a CRLF file depends on; a caller that hands _split text read
+    any other way does."""
+    text = (REPO_ROOT / "lenses" / "clarity.md").read_text(encoding="utf-8")
+
+    assert lenses._split("clarity", text.replace("\n", "\r\n")) == lenses._split("clarity", text)
 
 
 def test_a_file_with_no_output_contract_is_refused(tmp_path):
