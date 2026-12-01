@@ -202,10 +202,12 @@ def run_of(payload, exit_code=0):
      None),
     ({**claude_payloads.real_max_turns(), "subtype": "ERROR_MAX_TURNS",
       "terminal_reason": "completed"}, None),
+    ({**claude_payloads.real_max_budget(), "subtype": "ERROR_MAX_BUDGET_USD",
+      "terminal_reason": "BUDGET_EXHAUSTED"}, None),
 ], ids=["real-turns", "real-budget", "documented-turns", "turns-by-terminal-reason",
         "turns-by-subtype", "budget-by-subtype", "budget-by-terminal-reason",
         "near-budget-subtype", "near-budget-terminal", "budget-over-turns", "success",
-        "is-error", "not-strings", "other-case"])
+        "is-error", "not-strings", "other-case", "other-case-budget"])
 def test_the_stop_reason_is_read_from_the_payload(payload, expected):
     assert run_of(payload).stop_reason() == expected
     assert ReviewStepRun(run_of(payload), 1.0).stop_reason() == expected
