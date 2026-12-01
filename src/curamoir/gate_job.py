@@ -248,7 +248,14 @@ def _prepare(repo, run, state, *, bead, base, head, brief):
         _refuse(run, state, Reason.GUARD_ERROR, f"a gate record for {bead} already exists at "
                                                 f"{_relative(repo, path)}; this slice does not "
                                                 f"replace one: {recovery}")
-    leftovers = _leftovers(path.parent)
+    try:
+        leftovers = _leftovers(path.parent)
+    except OSError as error:
+        # A path that is a file, or a directory that cannot be listed: refused
+        # with a sentence like every other unusable input here, never a crash.
+        _refuse(run, state, Reason.GUARD_ERROR,
+                f"the record directory {_relative(repo, path.parent)}/ cannot be read "
+                f"({error}): {recovery}")
     if leftovers:
         _refuse(run, state, Reason.GUARD_ERROR,
                 f"{_relative(repo, path.parent)}/ holds {', '.join(leftovers)} from an earlier "
@@ -260,7 +267,9 @@ def _prepare(repo, run, state, *, bead, base, head, brief):
 
 def _leftovers(directory: Path) -> list:
     """What the bead's record directory holds besides the record's lock
-    (module docstring, "A record is never replaced"), sorted by name."""
+    (module docstring, "A record is never replaced"), sorted by name; [] when
+    it does not exist. Any other OSError (a file in its place, no permission
+    to list it) propagates for the caller to refuse."""
     try:
         return sorted(entry.name for entry in directory.iterdir()
                       if entry.name != record.LOCK_NAME)

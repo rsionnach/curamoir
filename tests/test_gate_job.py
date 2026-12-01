@@ -528,6 +528,26 @@ def test_raw_output_left_from_an_earlier_run_without_its_record_is_refused(
     assert sandbox.wrapped == [] and sandbox.self_tests == [] and calls(reviewers) == []
 
 
+def test_a_record_directory_that_cannot_be_listed_is_refused_not_a_crash(
+        repo, capsys, reviewers, sandbox):
+    """A file where the bead's record directory should be: record.json under
+    it does not exist, and listing it raises NotADirectoryError, which is a
+    refusal with a sentence, never a traceback (cm-8ap.29, correctness)."""
+    directory = repo / ".curamoir" / "state" / "r5" / BEAD
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    directory.write_text("not a directory\n", encoding="utf-8")
+
+    code, line, _ = gate(repo, capsys)
+
+    assert code == runner.EXIT_REFUSED and line["state"] == "REFUSED"
+    assert line["reason"].startswith(f"the record directory .curamoir/state/r5/{BEAD}/ cannot "
+                                     "be read (")
+    assert line["reason"].endswith("): " + RECOVERY)
+    assert "Not a directory" in line["reason"]
+    assert directory.read_text(encoding="utf-8") == "not a directory\n"
+    assert sandbox.wrapped == [] and sandbox.self_tests == [] and calls(reviewers) == []
+
+
 def test_only_the_records_lock_is_not_a_leftover(tmp_path):
     (tmp_path / record.LOCK_NAME).write_text("", encoding="utf-8")
     assert gate_job._leftovers(tmp_path) == []
