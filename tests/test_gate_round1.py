@@ -72,15 +72,22 @@ def broken(reason="exit"):
 
 
 def crashed(reason="exit", cost=0.02):
-    """A call that crashed (exit 1) but reported its cost in an error
-    payload (claude_payloads.is_error, at the exit code the CLI gave the
-    probed budget stop): retried with what is left of its share."""
+    """A call that exited 1 with an error payload that reports its cost
+    (claude_payloads.is_error: subtype "success", is_error true, a result).
+    An invented shape: no captured CLI output has this combination (the
+    2026-12-01 probe's exit 1 was a budget stop, whose payload is
+    claude_payloads.real_max_budget). It drives the retry-cap arithmetic;
+    malformed() is the real-shaped trigger of a cost-reporting retry.
+    Retried with what is left of its share."""
     payload = claude_payloads.is_error(f"boom {reason}", cost=cost)
     return ReviewStepRun(FixStepRun(("claude",), 1, json.dumps(payload), f"boom {reason}"), 0.1)
 
 
-def malformed(lens):
-    payload = claude_payloads.success("I looked and it is fine.")
+def malformed(lens, cost=0.02):
+    """A real-shaped, finished call (claude_payloads.success, exit 0) whose
+    report has no usable R5-FINDINGS line: it reported its cost, so a retry
+    gets what is left of the lens's share."""
+    payload = claude_payloads.success("I looked and it is fine.", cost=cost)
     return ReviewStepRun(FixStepRun(("claude",), 0, json.dumps(payload), ""), 0.1)
 
 
@@ -475,6 +482,22 @@ def test_a_large_change_is_refused_saying_what_it_needs_per_deep_lens():
         "($0.02 per KB of the diff and brief, measured on the one real gate run, "
         "2026-12-01), so nothing was dispatched")
     assert rounds.plan_caps(found, 30.0, HEADROOM, needs=needs).refusal is None
+
+
+def test_the_needs_clause_names_the_largest_deep_floor_when_the_deep_floors_differ():
+    """One deep lens's one-pass estimate ($9.00 for edge_cases) beats the
+    measured floor ($4.26 on 213 KB), so the deep floors are unequal: the
+    refusal names what the dearest deep lens needs, the figure a user sets
+    gate.per_run_ceiling_usd from, never the cheapest."""
+    estimate = floors(correctness=0.6, edge_cases=9.0, provenance=0.3, clarity=0.05)
+    found = rounds.round1_floors(dispatches(), estimate, 213_000)
+    needs = rounds.needs_per_deep_lens(found, dispatches())
+
+    plan = rounds.plan_caps(found, 15.0, HEADROOM, needs=needs)
+
+    assert needs.startswith("; this change needs about $9.00 per deep lens ")
+    assert "this change needs about $9.00 per deep lens" in plan.refusal
+    assert "$4.26 per deep lens" not in plan.refusal
 
 
 def test_no_deep_lens_needs_no_clause():
@@ -1053,6 +1076,26 @@ def test_a_retry_is_capped_at_the_share_less_what_the_first_call_reported():
     assert result.unavailable == ()
     assert [(c["attempt"], c["cap"], c["cost"]) for c in result.calls
             if c["lens"] == "edge_cases"] == [(1, 1.0, 0.3), (2, 0.7, 0.02)]
+
+
+def test_a_retry_after_a_real_shaped_unparsable_report_is_capped_at_what_is_left():
+    """The realistic trigger of a cost-reporting retry: a finished call
+    (exit 0, is_error false) whose report has no usable R5-FINDINGS line
+    and that reported $0.30. Its retry is capped at the share less that,
+    rounded down to the cent."""
+    plan = clean_plan()
+    plan["edge_cases"] = [malformed("edge_cases", cost=0.3), good("edge_cases")]
+    seam = Seam(plan)
+
+    result = run(seam)
+
+    share = caps_of(seam, "edge_cases")[0]
+    assert share == 1.0
+    assert caps_of(seam, "edge_cases") == [share, rounds.cents_down(share - 0.3)]
+    assert caps_of(seam, "edge_cases")[1] == 0.7
+    assert result.unavailable == ()
+    assert [(c["attempt"], c["cost"]) for c in result.calls
+            if c["lens"] == "edge_cases"] == [(1, 0.3), (2, 0.02)]
 
 
 def test_a_crash_that_reported_no_cost_counts_as_its_whole_share_and_is_not_retried():

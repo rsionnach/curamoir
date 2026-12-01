@@ -1160,6 +1160,32 @@ def test_a_round_1_where_no_call_started_drops_the_provisional_cost(
 
 
 @needs_ast_grep
+def test_a_spend_file_that_cannot_be_written_is_a_notice_and_the_round_stands(
+        repo, capsys, reviewers, sandbox, monkeypatch):
+    """_write_spend: a directory where round-2/spend.json goes makes the
+    write fail. That is one notice naming the file; the round is still
+    REVIEWED, its record appended and the raw output written. The directory
+    is made once the raw output is written, just before the spend (a
+    round-2 left before the run is refused as an earlier run's)."""
+    raw = repo / ".curamoir" / "state" / "r5" / BEAD / "round-2"
+    real = gate_job._write_raw
+
+    def then_block_the_spend_file(directory, raw_, notice):
+        real(directory, raw_, notice)
+        (directory / "round-2" / "spend.json").mkdir()
+
+    monkeypatch.setattr(gate_job, "_write_raw", then_block_the_spend_file)
+
+    code, line, err = gate(repo, capsys)
+
+    assert code == runner.EXIT_SUCCESS and line["state"] == "REVIEWED", err
+    assert f"round 1's spend could not be written to {raw / 'spend.json'}: " in err
+    assert [r["kind"] for r in record_of(repo)["rounds"]] == ["preflight", "review"]
+    assert len(list(raw.glob("*.payload.json"))) == 4
+    assert (raw / "spend.json").is_dir()
+
+
+@needs_ast_grep
 def test_a_failed_append_keeps_the_raw_output_and_the_spend(repo, capsys, reviewers, sandbox,
                                                            monkeypatch):
     real = record.append_round

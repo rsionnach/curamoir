@@ -271,6 +271,15 @@ def test_the_refusal_says_which_call_and_why():
     assert "$0.92 one turn of 'claude-sonnet-5'" in message
 
 
+def test_a_refusal_after_spending_past_the_ceiling_leaves_nothing_never_a_negative():
+    """A scan that reported more than the ceiling (an overshoot past its
+    headroom) leaves $0.00, not a negative amount."""
+    message = budget_refusal("the fix step", "claude-sonnet-5", 5, 5.5, 0.92)
+
+    assert "leaves $0.00" in message and "($5.50," in message
+    assert "$-" not in message and "-0." not in message
+
+
 def test_the_shipped_ceilings():
     """Rob, 2026-12-01: the sweep's per-run ceiling is raised to $5, so a
     sweep on the cheap model has a cap above $0 for its calls."""

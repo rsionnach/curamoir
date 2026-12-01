@@ -792,18 +792,24 @@ def test_a_scan_the_cli_reports_as_an_error_failed(tmp_path, payload):
     assert scan.cost_usd == 0.02
 
 
-@pytest.mark.parametrize("payload, why", [
-    (claude_payloads.real_max_budget(cost=1.1), "reached its budget cap"),
-    (claude_payloads.real_max_turns(cost=1.1), "reached its turn limit"),
-    ({**claude_payloads.real_max_turns(cost=1.1), "is_error": False}, "reached its turn limit"),
+@pytest.mark.parametrize("payload, exit_code, why", [
+    (claude_payloads.real_max_budget(cost=1.1), 1, "reached its budget cap"),
+    (claude_payloads.real_max_turns(cost=1.1), 1, "reached its turn limit"),
+    ({**claude_payloads.real_max_turns(cost=1.1), "is_error": False}, 0,
+     "reached its turn limit"),
 ], ids=["budget", "turns", "turns-not-flagged-as-error"])
-def test_a_scan_stopped_by_its_own_limit_says_which(tmp_path, payload, why):
+def test_a_scan_stopped_by_its_own_limit_says_which(tmp_path, payload, exit_code, why):
     """cm-8ap.29: a scan its `--max-budget-usd` or `--max-turns` stopped is
     FAILED with that named (fix_step.FixStepRun.stop_reason), its cost
-    kept, rather than "exited 0"."""
+    kept, rather than "exited 0".
+
+    The real stops exit 1, as the CLI exits on a budget stop (the probe of
+    2026-12-01). The "turns-not-flagged-as-error" case is invented: a stop
+    with `is_error` false at exit 0, so neither the exit code nor
+    `is_error` fails the scan and the stop alone decides (tier1's
+    `or stopped`)."""
     repo = tier1_repo(tmp_path)
-    # Exit 1, as the CLI exits on a budget stop (the probe of 2026-12-01).
-    claude, log = fake_claude(tmp_path, "scan", None, payload=payload, exit_code=1)
+    claude, log = fake_claude(tmp_path, "scan", None, payload=payload, exit_code=exit_code)
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         lint_sandbox(sandbox)
         scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude,

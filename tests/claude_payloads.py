@@ -82,7 +82,9 @@ def real_max_budget(cost=0.17, num_turns=1, **options):
     `error_max_budget_usd`, terminal_reason `budget_exhausted`, is_error
     true, stop_reason `end_turn`, one turn, `errors` naming the cap, no
     `result`, and a cost far over the cap (the first turn always runs).
-    The CLI exited 1. On the real payload's other keys; values invented."""
+    The CLI exited 1. On the real payload's other keys; values invented.
+    The probe's payload is kept, git-ignored and private, at
+    .claude/r5-reports/cm-8ap.29-probes/out-budget.json."""
     return real_stop("error_max_budget_usd", "budget_exhausted",
                      "Reached maximum budget ($0.01)", cost=cost, num_turns=num_turns,
                      stop_reason="end_turn", **options)
