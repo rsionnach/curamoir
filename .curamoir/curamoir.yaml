@@ -167,5 +167,6 @@ gate:
   test_excludes: []
   # The gate's own per-run ceiling (Rob, 2026-12-01): round 1's pre-check, its
   # per-lens hard caps and the job guard's estimate for a gate run.
-  # budget.per_run_ceiling_usd above is the sweep's.
-  per_run_ceiling_usd: 15
+  # budget.per_run_ceiling_usd above is the sweep's. 30 here, not the shipped
+  # 15: a change the size of cm-8ap.29's needs about $4.3 per deep lens.
+  per_run_ceiling_usd: 30

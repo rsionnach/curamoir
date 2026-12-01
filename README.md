@@ -385,7 +385,7 @@ exported. The ledger records every run's tokens.
 
 A measured cost table will replace this paragraph before release. The current
 estimate for the workflow on a small repo is roughly $4–5 a month against a
-default $15 ceiling. That figure is an estimate, not a measurement.
+default $40 ceiling. That figure is an estimate, not a measurement.
 
 ## Licence
 

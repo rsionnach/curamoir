@@ -365,40 +365,58 @@ def floors(correctness=0.5, edge_cases=0.4, provenance=0.3, clarity=0.05):
 
 
 def test_each_lens_gets_an_equal_share_of_what_remains_after_the_headroom():
-    """Rob, 2026-12-01: $10 less 3 x $2.30 + $0.92 of headroom leaves $2.18,
-    so each of the four lenses is capped at $0.545."""
-    plan = rounds.plan_caps(floors(), 10.0, HEADROOM)
+    """Rob, 2026-12-01: $10.50 less 3 x $2.30 + $0.92 of headroom leaves
+    $2.68, so each of the four lenses is capped at $0.67."""
+    plan = rounds.plan_caps(floors().per_lens, 10.5, HEADROOM)
 
     assert plan.refusal is None
-    assert plan.caps == dict.fromkeys(FOUR, 0.545)
+    assert plan.caps == dict.fromkeys(FOUR, 0.67)
     assert plan.headroom == HEADROOM and plan.headroom_usd == pytest.approx(7.82)
-    assert plan.floors == floors().per_lens and plan.remaining_usd == 10.0
+    assert plan.floors == floors().per_lens and plan.remaining_usd == 10.5
+
+
+@pytest.mark.parametrize(("remaining", "share"), [
+    (10.0, 0.54),      # $2.18 / 4 = $0.545: down, never up to $0.55
+    (7.82 + 0.999, 0.24),
+    (7.82 + 0.07 * 4, 0.07),  # a float a hair under 7 cents is still 7 cents
+    (7.82 + 1.15 * 4, 1.15),
+])
+def test_shares_are_rounded_down_to_the_cent_so_the_caps_never_pass_the_pool(remaining, share):
+    plan = rounds.plan_caps(dict.fromkeys(FOUR, 0.0), remaining, HEADROOM)
+
+    assert plan.caps == dict.fromkeys(FOUR, share)
+    assert sum(plan.caps.values()) + plan.headroom_usd <= remaining + 1e-9
+
+
+def test_cents_down_never_rounds_up():
+    assert [rounds.cents_down(x) for x in (0.545, 0.0099, 0.07, 1.15, 2.0, -0.001)] == [
+        0.54, 0.0, 0.07, 1.15, 2.0, -0.01]
 
 
 def test_a_share_equal_to_its_floor_passes_and_one_a_hundredth_of_a_cent_under_is_refused():
-    exact = floors(correctness=0.545)
+    exact = floors(correctness=0.54).per_lens
     assert rounds.plan_caps(exact, 10.0, HEADROOM).refusal is None
 
-    under = floors(correctness=0.5451)
+    under = floors(correctness=0.5401).per_lens
     assert rounds.plan_caps(under, 10.0, HEADROOM).refusal is not None
 
 
 def test_a_share_under_its_lenss_floor_refuses_the_round_naming_every_figure():
-    plan = rounds.plan_caps(floors(correctness=0.6), 10.0, HEADROOM)
+    plan = rounds.plan_caps(floors(correctness=0.6).per_lens, 10.0, HEADROOM)
 
     assert plan.refusal == (
-        "round 1 may spend $10.00, less $7.82 reserved as one turn's headroom per call "
+        "round 1 may spend $10.00, less $7.82 reserved as one turn's headroom per lens "
         "(correctness $2.3000, edge_cases $2.3000, provenance $2.3000, clarity $0.9200), "
-        "which leaves each lens a share of $0.5450; share against one-pass estimate: "
-        "correctness $0.5450 < $0.6000, edge_cases $0.5450 >= $0.4000, "
-        "provenance $0.5450 >= $0.3000, clarity $0.5450 >= $0.0500; a share under its "
-        "estimate cannot pay for one pass, so nothing was dispatched")
+        "which leaves each lens a share of $0.5400; share against floor: "
+        "correctness $0.5400 < $0.6000, edge_cases $0.5400 >= $0.4000, "
+        "provenance $0.5400 >= $0.3000, clarity $0.5400 >= $0.0500; a share under its "
+        "floor cannot pay for the review, so nothing was dispatched")
 
 
 def test_less_than_the_headroom_remaining_is_refused_and_no_figure_is_negative():
-    plan = rounds.plan_caps(floors(), 5.0, HEADROOM)
+    plan = rounds.plan_caps(floors().per_lens, 5.0, HEADROOM)
 
-    assert plan.refusal is not None and "-" not in plan.refusal.replace("one-pass", "")
+    assert plan.refusal is not None and "-" not in plan.refusal
     assert "round 1 may spend $5.00, less $7.82 reserved" in plan.refusal
     assert "each lens a share of $0.0000" in plan.refusal
     assert "clarity $0.0000 < $0.0500" in plan.refusal
@@ -407,7 +425,7 @@ def test_less_than_the_headroom_remaining_is_refused_and_no_figure_is_negative()
 def test_a_share_of_zero_is_refused_even_under_a_zero_floor():
     """A call cannot be started with no cap (fix_step.budget_flag_value), so
     a share that is not above $0 refuses the round whatever its floor."""
-    plan = rounds.plan_caps(floors(0, 0, 0, 0), 7.82, HEADROOM)
+    plan = rounds.plan_caps(floors(0, 0, 0, 0).per_lens, 7.82 + 0.0399, HEADROOM)
 
     assert plan.refusal is not None and "share of $0.0000" in plan.refusal
 
@@ -415,18 +433,53 @@ def test_a_share_of_zero_is_refused_even_under_a_zero_floor():
 def test_a_month_already_spent_names_why_beside_the_zero():
     why = "month-to-date spend $40.00 is already at or over the $40.00 monthly ceiling"
 
-    plan = rounds.plan_caps(floors(), 0.0, HEADROOM, exhausted=why)
+    plan = rounds.plan_caps(floors().per_lens, 0.0, HEADROOM, exhausted=why)
 
     assert plan.refusal.startswith(f"round 1 may spend $0.00 ({why}), less $7.82 reserved")
 
 
-def test_a_share_or_floor_under_a_hundredth_of_a_cent_never_reads_as_zero():
-    tiny = {"correctness": 0.0, "edge_cases": 0.0, "provenance": 0.0, "clarity": 0.0}
-    plan = rounds.plan_caps(floors(clarity=0.00004, correctness=2.0), 0.0002, tiny)
+def test_a_floor_under_a_hundredth_of_a_cent_never_reads_as_zero():
+    plan = rounds.plan_caps(floors(clarity=0.00004, correctness=2.0).per_lens, 10.0, HEADROOM)
 
-    assert "share of <$0.0001" not in plan.refusal  # 0.00005 rounds to $0.0001
-    assert "clarity $0.0001 >= <$0.0001" in plan.refusal
-    assert "correctness $0.0001 < $2.0000" in plan.refusal
+    assert "clarity $0.5400 >= <$0.0001" in plan.refusal
+    assert "correctness $0.5400 < $2.0000" in plan.refusal
+
+
+def test_a_deep_lenss_floor_is_the_measured_cost_of_a_change_this_size():
+    """Rob, 2026-12-01: $0.02 per KB of the diff and brief for a deep lens,
+    the one real run's ~$4.3 per deep lens on 213 KB; never under its
+    one-pass estimate. The cheap lens keeps its one-pass estimate."""
+    assert rounds.DEEP_LENS_USD_PER_DIFF_KB == 0.02
+    estimate = floors(correctness=0.6, edge_cases=9.0, provenance=0.3, clarity=0.05)
+
+    found = rounds.round1_floors(dispatches(), estimate, 213_000)
+
+    assert found == {"correctness": pytest.approx(4.26), "edge_cases": 9.0,
+                     "provenance": pytest.approx(4.26), "clarity": 0.05}
+    assert [d.tier for d in dispatches()] == ["deep", "deep", "deep", "cheap"]
+
+
+def test_a_large_change_is_refused_saying_what_it_needs_per_deep_lens():
+    found = rounds.round1_floors(dispatches(), floors(), 213_000)
+    needs = rounds.needs_per_deep_lens(found, dispatches())
+
+    plan = rounds.plan_caps(found, 15.0, HEADROOM, needs=needs)
+
+    assert plan.refusal == (
+        "round 1 may spend $15.00, less $7.82 reserved as one turn's headroom per lens "
+        "(correctness $2.3000, edge_cases $2.3000, provenance $2.3000, clarity $0.9200), "
+        "which leaves each lens a share of $1.7900; share against floor: "
+        "correctness $1.7900 < $4.2600, edge_cases $1.7900 < $4.2600, "
+        "provenance $1.7900 < $4.2600, clarity $1.7900 >= $0.0500; a share under its "
+        "floor cannot pay for the review; this change needs about $4.26 per deep lens "
+        "($0.02 per KB of the diff and brief, measured on the one real gate run, "
+        "2026-12-01), so nothing was dispatched")
+    assert rounds.plan_caps(found, 30.0, HEADROOM, needs=needs).refusal is None
+
+
+def test_no_deep_lens_needs_no_clause():
+    cheap = [Dispatch(LENSES["clarity"], "model-cheap", "cheap", "p")]
+    assert rounds.needs_per_deep_lens({"clarity": 1.0}, cheap) == ""
 
 
 # ---- the round
@@ -1013,7 +1066,8 @@ def test_a_crash_that_reported_no_cost_counts_as_its_whole_share_and_is_not_retr
     assert result.unavailable == ("clarity",)
     assert result.reasons["clarity"] == (
         "exit 1, and no retry: of the lens's $1.0000 share the first call reported no "
-        "cost, so counts as all of it, which leaves nothing above $0")
+        "cost, so counts as all of it, which leaves nothing above $0 (the spend bound wins "
+        "over the retry)")
 
 
 def test_a_first_call_that_spent_its_whole_share_is_not_retried():
@@ -1026,7 +1080,7 @@ def test_a_first_call_that_spent_its_whole_share_is_not_retried():
     assert seam.count("clarity") == 1
     assert result.reasons["clarity"] == (
         "exit 1, and no retry: of the lens's $1.0000 share the first call spent $1.0000, "
-        "which leaves nothing above $0")
+        "which leaves nothing above $0 (the spend bound wins over the retry)")
 
 
 def test_a_call_that_never_started_leaves_the_whole_share_for_the_retry():
@@ -1068,10 +1122,12 @@ def test_a_call_stopped_at_its_own_limit_is_unavailable_at_once_and_not_retried(
     assert call["stop"] == ("max_turns" if named.startswith("turn") else "max_budget")
 
 
-def spend_of(plan, caps=None):
+def spend_of(plan, caps=None, headroom=None):
     result = run(Seam(plan), caps=caps or CAPS)
-    caps_plan = rounds.RoundCaps(10.0, HEADROOM, dict(caps or CAPS), floors().per_lens)
-    return result, rounds.round1_spend(result, caps_plan, floors())
+    caps_plan = rounds.RoundCaps(10.0, headroom or HEADROOM, dict(caps or CAPS),
+                                 floors(correctness=4.26).per_lens)
+    return result, rounds.round1_spend(result.calls, caps_plan, floors(),
+                                       cost_usd=result.cost_usd, reasons=result.reasons)
 
 
 def test_an_overshoot_above_the_lenss_headroom_marks_the_spend_degraded():
@@ -1091,7 +1147,46 @@ def test_an_overshoot_above_the_lenss_headroom_marks_the_spend_degraded():
                                "overshoot_usd": 1.0}
     assert spend["estimate"] == {"total_usd": floors().total_usd,
                                  "per_lens": floors().per_lens}
+    assert spend["floors"] == floors(correctness=4.26).per_lens
     assert spend["caps"] == CAPS and spend["headroom"] == HEADROOM
+    assert spend["stopped"] is False
+    assert spend["reasons"] == {"clarity": "budget cap reached, so it was not retried: a call "
+                                           "stopped at its own limit is never retried"}
+
+
+def test_an_overshoot_exactly_at_the_headroom_is_not_degraded():
+    plan = clean_plan()
+    plan["clarity"] = [stopped(claude_payloads.real_max_budget(cost=1.0))]
+
+    _, spend = spend_of(plan, caps={**CAPS, "clarity": 0.5},
+                        headroom={**HEADROOM, "clarity": 0.5})
+
+    [call] = [c for c in spend["calls"] if c["lens"] == "clarity"]
+    assert call["overshoot"] == call["headroom"] == 0.5
+    assert spend["degraded"] is False and spend["why"] is None
+
+
+def test_a_retry_cap_is_rounded_down_to_the_cent():
+    plan = clean_plan()
+    plan["edge_cases"] = [crashed(cost=0.333), good("edge_cases")]
+    seam = Seam(plan)
+
+    run(seam)
+
+    assert caps_of(seam, "edge_cases") == [1.0, 0.66]
+
+
+def test_a_stopped_rounds_spend_is_what_its_calls_reported():
+    calls = [{"lens": "clarity", "attempt": 1, "model": "m", "cap": 1.0, "cost": 0.4,
+              "stop": None}]
+    caps_plan = rounds.RoundCaps(10.0, HEADROOM, CAPS, floors().per_lens)
+
+    spend = rounds.round1_spend(calls, caps_plan, floors(),
+                                cost_usd=rounds.stopped_cost(calls), reasons={}, stopped=True)
+
+    assert spend["stopped"] is True and spend["totals"]["cost_usd"] == 0.4
+    assert rounds.stopped_cost([*calls, {**calls[0], "cost": None}]) is None
+    assert rounds.stopped_cost([]) == 0
 
 
 def test_an_overshoot_within_the_headroom_is_not_degraded():

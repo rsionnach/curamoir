@@ -58,7 +58,7 @@ def test_the_review_argv_is_read_only_and_bounded(sandboxed, tmp_path):
     assert argv[:2] == ["-p", "review this"]
     assert value_after(argv, "--tools") == "Read,Grep,Glob" == ",".join(REVIEW_TOOLS)
     assert value_after(argv, "--model") == "some-model"
-    assert value_after(argv, "--max-turns") == str(REVIEW_MAX_TURNS) == "40"
+    assert value_after(argv, "--max-turns") == str(REVIEW_MAX_TURNS) == "80"
     assert value_after(argv, "--output-format") == "json"
     rules = value_after(argv, "--allowedTools") if "--allowedTools" in argv else ""
     assert "Edit" not in rules and "Bash" not in rules

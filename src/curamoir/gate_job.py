@@ -76,13 +76,20 @@ the job guard's estimate for a gate run (job_guard.PER_RUN_ESTIMATE_KEYS);
 cap, ``claude --max-budget-usd``, which the CLI checks after each turn, so a
 call can overshoot it by one turn. From what round 1 may spend, one turn's
 headroom per lens (budget.turn_headroom of its model) is reserved, and the
-rest is split equally: each lens's cap. The round is refused BUDGET, with a
+rest is split equally, rounded down to the cent: each lens's cap. The round is refused BUDGET, with a
 BUDGET verdict and nothing dispatched, when a share is under that lens's
-one-pass estimate (rounds.plan_caps). A retry, for a crash or a report that
-cannot be used, gets only what is left of its lens's share; a call stopped
-at its turn limit or its cap is never retried (rounds.run_round1). Each
-call's cap, cost, stop and overshoot are written beside the record as
-``round-2/spend.json`` (rounds.round1_spend), and the state line's
+floor (rounds.round1_floors: for a deep lens, $0.02 per KB of the diff and
+brief as the one real run measured, or its one-pass estimate if larger; for
+clarity, its one-pass estimate), and the sentence says what the change
+needs per deep lens (rounds.plan_caps). The spend bound wins over the
+retry: a retry, for a crash or a report that cannot be used, gets only what
+is left of its lens's share, so a call that reported no cost (a crash with
+no JSON, a timeout) is not retried; a call stopped at its turn limit or its
+cap is never retried (rounds.run_round1). Each UNAVAILABLE lens's reason is
+on the state line's lens entry and in spend.json. Each call's cap, cost,
+stop and overshoot are written beside the record as ``round-2/spend.json``
+(rounds.round1_spend), for a stopped round too with what is known, as its
+raw output is; and the state line's
 ``round1.spend`` carries the caps, the headroom and ``degraded``: true when
 a call overshot its cap by more than its lens's headroom, which the run's
 sentence then names.
@@ -492,7 +499,9 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
     remaining, exhausted = _remaining(run, config, prices, notice)
     # Every model was priced in _prepare, so turn_headroom cannot raise here.
     headroom = {d.lens.name: budget.turn_headroom(prices, d.model) for d in dispatches}
-    plan = rounds.plan_caps(estimate, remaining, headroom, exhausted=exhausted)
+    floors = rounds.round1_floors(dispatches, estimate, given_bytes)
+    plan = rounds.plan_caps(floors, remaining, headroom, exhausted=exhausted,
+                            needs=rounds.needs_per_deep_lens(floors, dispatches))
     over = plan.refusal
     if over is not None:
         try:
@@ -509,22 +518,30 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
     # Replaced below by what the calls reported.
     run.note(input_tokens=budget.UNRECORDED, output_tokens=budget.UNRECORDED,
              model=config["models"]["deep"])
-    kept = {}
+    kept, kept_calls = {}, {}
     try:
         result = rounds.run_round1(review, dispatches, head=head, n=REVIEW_ROUND,
                                    runner=run.runner, timeout=review_options["timeout_seconds"],
                                    max_turns=review_options["max_turns"],
-                                   caps=plan.caps, claude=CLAUDE, kept=kept)
+                                   caps=plan.caps, claude=CLAUDE, kept=kept,
+                                   kept_calls=kept_calls)
     except BaseException:
         # Stopped (Terminated, ^C): the round killed its running calls; the
-        # attempts that finished were paid for, so their output is kept.
+        # attempts that finished were paid for, so their output is kept, and
+        # so is what is known of their spend.
         _write_raw(settings["path"].parent, kept, notice)
+        made = [call for d in dispatches for call in kept_calls.get(d.lens.name, ())]
+        _write_spend(settings["path"].parent,
+                     rounds.round1_spend(made, plan, estimate,
+                                         cost_usd=rounds.stopped_cost(made), reasons={},
+                                         stopped=True), notice)
         raise
     fields = ledger_fields(result, config["models"]["deep"])
     run.unnote(*(LEDGER_COST_FIELDS - fields.keys()))
     run.note(**fields)
     settings["ledger"] = fields
-    spend = rounds.round1_spend(result, plan, estimate)
+    spend = rounds.round1_spend(result.calls, plan, estimate, cost_usd=result.cost_usd,
+                                reasons=result.reasons)
     state["round1"] = _round1_state(result, estimate, spend)
     # Before the round is appended, so a failed append keeps the reviewers'
     # paid-for output (the merge can be made again from it) and its spend.
@@ -581,7 +598,8 @@ def _round1_state(result, estimate, spend) -> dict:
         for finding in entry["findings"]:
             if finding.get("severity") in counts:
                 counts[finding["severity"]] += 1
-        lenses_[name] = {"status": entry["status"], "model": entry["model"], "findings": counts}
+        lenses_[name] = {"status": entry["status"], "model": entry["model"], "findings": counts,
+                         "reason": result.reasons.get(name)}
     merge = result.round["merge"]
     return {"wall_clock_s": round(result.wall_clock_s, 3),
             "sum_duration_s": round(result.sum_duration_s, 3),

@@ -1455,7 +1455,8 @@ REVIEW_TOOLS = ("Read", "Grep", "Glob")
 
 #: The bounds on one reviewer's call, beside the budget pre-check (Rob,
 #: 2026-11-28): a round cannot run away on turns or on wall-clock time.
-REVIEW_MAX_TURNS = 40
+#: The turns are 80, as gate.review.max_turns's default (Rob, 2026-12-01).
+REVIEW_MAX_TURNS = 80
 REVIEW_TIMEOUT = 1200
 
 _TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",

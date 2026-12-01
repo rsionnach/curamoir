@@ -115,7 +115,9 @@ DEFAULTS = {
         "deep": "claude-opus-5",
     },
     "budget": {
-        "monthly_ceiling_usd": 15,
+        # 40 since cm-8ap.29 (Rob, 2026-12-01): at 15 it equalled the gate's
+        # per-run ceiling, so any spend in the month refused a gate run.
+        "monthly_ceiling_usd": 40,
         "per_run_ceiling_usd": 5,
         "on_ceiling": "pause",
         # Scheduled jobs are non-latency-sensitive by definition, and the Batch

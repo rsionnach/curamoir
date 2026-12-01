@@ -20,7 +20,7 @@ def test_an_empty_config_yields_the_documented_defaults():
     config = load_config({})
 
     assert config["version"] == 1
-    assert config["budget"]["monthly_ceiling_usd"] == 15
+    assert config["budget"]["monthly_ceiling_usd"] == 40  # Rob, 2026-12-01
     assert config["sweep"]["max_open_prs"] == 3
     assert config["promotion"]["fix_threshold"] == 3
 

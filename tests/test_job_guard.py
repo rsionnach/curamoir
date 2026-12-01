@@ -231,9 +231,10 @@ def test_the_gate_projects_its_own_per_run_ceiling_and_every_other_job_the_budge
 
 
 def test_the_default_gate_estimate_is_its_15_dollar_ceiling(harness):
-    """Defaults: $1 spent plus the gate's $15 passes nothing under the $15
-    monthly ceiling, so the gate is refused where the sweep ($5) runs."""
-    seed_spend(harness.ledger(), 1.00)
+    """Defaults (Rob, 2026-12-01): $25.01 spent plus the gate's $15 passes the
+    $40 monthly ceiling, so the gate is refused where the sweep ($5) runs."""
+    assert CEILING == 40
+    seed_spend(harness.ledger(), 25.01)
 
     gate_body, sweep_body = Spy(), Spy()
     gated = run_guarded(harness.repo, "gate", None, gate_body, now=october, opens_prs=False)
@@ -247,12 +248,13 @@ def test_the_default_gate_estimate_is_its_15_dollar_ceiling(harness):
 
 
 def test_the_configured_prices_are_the_ones_spend_is_computed_from(harness):
-    """Tokens worth $7 at the default price are $14 at a configured double
-    price: $14 plus the $2 estimate breaches the default $15 ceiling."""
+    """Tokens worth $18 at the default price are $36 at a configured double
+    price: $36 plus the $5 estimate breaches the default $40 ceiling, where
+    $18 plus $5 would not."""
     harness.write(".curamoir/curamoir.yaml", (
         "version: 1\nbudget:\n  prices:\n"
         f"    {CHEAP}: {{input: 2.00, output: {2 * OUTPUT_PRICE:.2f}}}\n"))
-    seed_spend(harness.ledger(), 7.00)
+    seed_spend(harness.ledger(), 18.00)
 
     result, body, ledger = sweep(harness, listing())
 

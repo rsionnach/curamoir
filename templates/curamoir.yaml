@@ -35,7 +35,9 @@ models:
   deep: claude-opus-5
 
 budget:
-  monthly_ceiling_usd: 15
+  # 40 since cm-8ap.29 (Rob, 2026-12-01): a month must hold the gate's $15
+  # per-run ceiling (gate.per_run_ceiling_usd) beside the sweep's runs.
+  monthly_ceiling_usd: 40
   per_run_ceiling_usd: 5
   # pause = refuse the run; warn = proceed but record a degraded check.
   on_ceiling: pause
