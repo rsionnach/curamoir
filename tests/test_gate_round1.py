@@ -31,7 +31,6 @@ from curamoir.gate.rounds import (
     REVIEW_BRIEF_PATH,
     REVIEW_DIFF_PATH,
     Dispatch,
-    check_budget,
     estimate_round1,
     review_prompt,
     run_round1,
@@ -43,8 +42,9 @@ from tests import claude_payloads
 HEAD = "a" * 40
 BASE = "b" * 40
 LENSES = lenses.load_all()
-OPTIONS = {"head": HEAD, "n": 1, "runner": None, "timeout": 5, "max_turns": 3,
-           "max_budget_usd": 1.0}
+#: Each lens's cap: a share large enough that no retry here runs out of it.
+CAPS = dict.fromkeys(lenses.LENS_NAMES, 1.0)
+OPTIONS = {"head": HEAD, "n": 1, "runner": None, "timeout": 5, "max_turns": 3, "caps": CAPS}
 
 
 def finding(lens, severity="IMPORTANT", claim="the loop skips the last item", path="src/a.py",
@@ -66,7 +66,17 @@ def good(lens, *items, seconds=2.31, cost=0.02, usage=None, state=None):
 
 
 def broken(reason="exit"):
+    """A call that crashed and printed no payload: it started, so its cost
+    counts as its whole share and it is not retried (rounds.spent_by)."""
     return ReviewStepRun(FixStepRun(("claude",), 1, "", f"boom {reason}"), 0.1)
+
+
+def crashed(reason="exit", cost=0.02):
+    """A call that crashed (exit 1) but reported its cost in an error
+    payload (claude_payloads.is_error, at the exit code the CLI gave the
+    probed budget stop): retried with what is left of its share."""
+    payload = claude_payloads.is_error(f"boom {reason}", cost=cost)
+    return ReviewStepRun(FixStepRun(("claude",), 1, json.dumps(payload), f"boom {reason}"), 0.1)
 
 
 def malformed(lens):
@@ -341,42 +351,82 @@ def test_an_unpriced_model_propagates():
         estimate_round1([Dispatch(LENSES["clarity"], "mystery", "cheap", "p")], 0, PRICES)
 
 
-def test_check_budget_refuses_an_over_budget_round_naming_both_figures_and_each_share():
-    estimate = estimate_round1(dispatches(), 10_000, PRICES)
-
-    refusal = check_budget(estimate, 1.00)
-
-    assert refusal is not None
-    assert f"${estimate.total_usd:.2f}" in refusal and "$1.00" in refusal
-    for name, usd in estimate.per_lens.items():
-        assert f"{name} ${usd:.4f}" in refusal
-    assert check_budget(estimate, estimate.total_usd) is None
-    assert check_budget(estimate, 100.0) is None
+#: One turn's headroom per lens, as budget.turn_headroom gives it at the
+#: shipped prices: claude-opus-5 for the three deep lenses, claude-sonnet-5
+#: for clarity.
+HEADROOM = {"correctness": 2.30, "edge_cases": 2.30, "provenance": 2.30, "clarity": 0.92}
+FOUR = ("correctness", "edge_cases", "provenance", "clarity")
 
 
-def test_check_budget_refuses_an_estimate_over_the_remainder_and_passes_one_under_it():
-    """check_budget alone: the same estimate is refused under a small
-    remainder and passed under a large one. The order (check_budget before
-    any dispatch) is the gate job's, pinned at the job level by
-    tests/test_gate_job.py's
-    test_an_over_budget_round_is_refused_with_the_budget_verdict_before_any_dispatch."""
-    estimate = estimate_round1(dispatches(), 10_000, PRICES)
-    assert 0.50 < estimate.total_usd < 500.0
-
-    refusal = check_budget(estimate, 0.50)
-
-    assert refusal is not None and refusal.endswith("over the $0.50 remaining; nothing was "
-                                                    "dispatched")
-    assert check_budget(estimate, 500.0) is None
+def floors(correctness=0.5, edge_cases=0.4, provenance=0.3, clarity=0.05):
+    per_lens = {"correctness": correctness, "edge_cases": edge_cases,
+                "provenance": provenance, "clarity": clarity}
+    return rounds.RoundEstimate(per_lens, sum(per_lens.values()))
 
 
-def test_a_share_under_a_hundredth_of_a_cent_never_reads_as_zero():
-    estimate = rounds.RoundEstimate({"correctness": 2.0, "clarity": 0.00004}, 2.00004)
+def test_each_lens_gets_an_equal_share_of_what_remains_after_the_headroom():
+    """Rob, 2026-12-01: $10 less 3 x $2.30 + $0.92 of headroom leaves $2.18,
+    so each of the four lenses is capped at $0.545."""
+    plan = rounds.plan_caps(floors(), 10.0, HEADROOM)
 
-    refusal = check_budget(estimate, 1.00)
+    assert plan.refusal is None
+    assert plan.caps == dict.fromkeys(FOUR, 0.545)
+    assert plan.headroom == HEADROOM and plan.headroom_usd == pytest.approx(7.82)
+    assert plan.floors == floors().per_lens and plan.remaining_usd == 10.0
 
-    assert refusal == ("round 1 is estimated at $2.00 (correctness $2.0000, clarity <$0.0001), "
-                       "over the $1.00 remaining; nothing was dispatched")
+
+def test_a_share_equal_to_its_floor_passes_and_one_a_hundredth_of_a_cent_under_is_refused():
+    exact = floors(correctness=0.545)
+    assert rounds.plan_caps(exact, 10.0, HEADROOM).refusal is None
+
+    under = floors(correctness=0.5451)
+    assert rounds.plan_caps(under, 10.0, HEADROOM).refusal is not None
+
+
+def test_a_share_under_its_lenss_floor_refuses_the_round_naming_every_figure():
+    plan = rounds.plan_caps(floors(correctness=0.6), 10.0, HEADROOM)
+
+    assert plan.refusal == (
+        "round 1 may spend $10.00, less $7.82 reserved as one turn's headroom per call "
+        "(correctness $2.3000, edge_cases $2.3000, provenance $2.3000, clarity $0.9200), "
+        "which leaves each lens a share of $0.5450; share against one-pass estimate: "
+        "correctness $0.5450 < $0.6000, edge_cases $0.5450 >= $0.4000, "
+        "provenance $0.5450 >= $0.3000, clarity $0.5450 >= $0.0500; a share under its "
+        "estimate cannot pay for one pass, so nothing was dispatched")
+
+
+def test_less_than_the_headroom_remaining_is_refused_and_no_figure_is_negative():
+    plan = rounds.plan_caps(floors(), 5.0, HEADROOM)
+
+    assert plan.refusal is not None and "-" not in plan.refusal.replace("one-pass", "")
+    assert "round 1 may spend $5.00, less $7.82 reserved" in plan.refusal
+    assert "each lens a share of $0.0000" in plan.refusal
+    assert "clarity $0.0000 < $0.0500" in plan.refusal
+
+
+def test_a_share_of_zero_is_refused_even_under_a_zero_floor():
+    """A call cannot be started with no cap (fix_step.budget_flag_value), so
+    a share that is not above $0 refuses the round whatever its floor."""
+    plan = rounds.plan_caps(floors(0, 0, 0, 0), 7.82, HEADROOM)
+
+    assert plan.refusal is not None and "share of $0.0000" in plan.refusal
+
+
+def test_a_month_already_spent_names_why_beside_the_zero():
+    why = "month-to-date spend $40.00 is already at or over the $40.00 monthly ceiling"
+
+    plan = rounds.plan_caps(floors(), 0.0, HEADROOM, exhausted=why)
+
+    assert plan.refusal.startswith(f"round 1 may spend $0.00 ({why}), less $7.82 reserved")
+
+
+def test_a_share_or_floor_under_a_hundredth_of_a_cent_never_reads_as_zero():
+    tiny = {"correctness": 0.0, "edge_cases": 0.0, "provenance": 0.0, "clarity": 0.0}
+    plan = rounds.plan_caps(floors(clarity=0.00004, correctness=2.0), 0.0002, tiny)
+
+    assert "share of <$0.0001" not in plan.refusal  # 0.00005 rounds to $0.0001
+    assert "clarity $0.0001 >= <$0.0001" in plan.refusal
+    assert "correctness $0.0001 < $2.0000" in plan.refusal
 
 
 # ---- the round
@@ -432,7 +482,7 @@ def test_a_lens_entry_carries_the_record_keys_and_the_tokens_it_used():
 
 def test_a_failed_lens_is_retried_once_at_the_same_head_then_recorded_unavailable():
     plan = clean_plan()
-    plan["edge_cases"] = [broken("one"), malformed("edge_cases")]
+    plan["edge_cases"] = [crashed("one"), malformed("edge_cases")]
     seam = Seam(plan)
 
     result = run(seam)
@@ -444,15 +494,16 @@ def test_a_failed_lens_is_retried_once_at_the_same_head_then_recorded_unavailabl
     assert "R5-FINDINGS" in result.reasons["edge_cases"]
     first, second = result.raw["edge_cases"]
     assert first["failure"] == "exit 1" and "boom one" in first["stderr_tail"]
-    assert first["report_text"] is None and first["payload"] is None
+    assert first["payload"]["is_error"] is True
     assert second["report_text"] == "I looked and it is fine."
     assert second["payload"]["result"] == "I looked and it is fine."
-    assert entry["duration_s"] == pytest.approx(0.1 + 2.31)  # the first has no payload: its wall-clock
+    assert entry["duration_s"] == pytest.approx(2 * 2.31)  # each payload's duration_ms
 
 
 def test_a_good_second_attempt_makes_the_lens_ok_and_sums_both_attempts():
     plan = clean_plan()
-    plan["provenance"] = [broken(), good("provenance", finding("provenance"), cost=0.1)]
+    plan["provenance"] = [crashed(cost=0.03), good("provenance", finding("provenance"),
+                                                    cost=0.1)]
 
     result = run(Seam(plan))
     entry = result.round["lenses"]["provenance"]
@@ -460,9 +511,9 @@ def test_a_good_second_attempt_makes_the_lens_ok_and_sums_both_attempts():
     assert entry["status"] == "ok" and len(entry["findings"]) == 1
     assert result.unavailable == ()
     assert [a["failure"] for a in result.raw["provenance"]] == ["exit 1", None]
-    assert entry["duration_s"] == pytest.approx(0.1 + 2.31)
-    assert entry["tokens_in"] is None  # one started call reported none: not a partial sum
-    assert result.cost_usd is None  # a call that ran reported no cost: not a total
+    assert entry["duration_s"] == pytest.approx(2 * 2.31)
+    assert entry["tokens_in"] == 2 * 1200  # both attempts' counts
+    assert result.cost_usd == pytest.approx(0.03 + 0.1 + 3 * 0.02)
 
 
 def test_unreported_usage_is_none_not_zero():
@@ -500,8 +551,8 @@ def test_the_merge_is_reproducible_from_the_raw_output_alone():
     plan = {
         "correctness": [good("correctness", finding("correctness"),
                              finding("correctness", "MINOR", "a naming slip", "src/b.py", 9, 9))],
-        "edge_cases": [broken(), good("edge_cases", finding("edge_cases", claim="the loop skips the last item"))],
-        "provenance": [broken(), malformed("provenance")],  # stays UNAVAILABLE
+        "edge_cases": [crashed(), good("edge_cases", finding("edge_cases", claim="the loop skips the last item"))],
+        "provenance": [crashed(), malformed("provenance")],  # stays UNAVAILABLE
         "clarity": [good("clarity", finding("clarity", "IMPORTANT", "an unclear name", "src/c.py", 1, 2))],
     }
 
@@ -571,7 +622,7 @@ def test_the_real_review_step_runs_four_stand_in_reviewers_in_one_sandbox(sandbo
 
     result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
                         head=sandboxed.base, n=1, runner=rounds.fix_step.LOCAL_RUNNER,
-                        timeout=60, max_turns=3, claude=claude, max_budget_usd=1.0)
+                        timeout=60, max_turns=3, claude=claude, caps=CAPS)
 
     assert result.unavailable == () and result.checkout_changed == ""
     assert [e["status"] for e in result.round["lenses"].values()] == ["ok"] * 4
@@ -584,7 +635,7 @@ def test_a_reviewer_that_changes_the_checkout_is_recorded_and_the_findings_stand
 
     result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
                         head=sandboxed.base, n=1, runner=rounds.fix_step.LOCAL_RUNNER,
-                        timeout=60, max_turns=3, claude=claude, max_budget_usd=1.0)
+                        timeout=60, max_turns=3, claude=claude, caps=CAPS)
 
     assert ".gitattributes" in result.checkout_changed
     assert len(result.round["merge"]["fix_list"]) == 1 and result.unavailable == ()
@@ -599,7 +650,7 @@ def test_a_reviewer_that_edits_or_adds_an_ordinary_file_is_recorded(sandboxed, t
 
     result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
                         head=sandboxed.base, n=1, runner=rounds.fix_step.LOCAL_RUNNER,
-                        timeout=60, max_turns=3, claude=claude, max_budget_usd=1.0)
+                        timeout=60, max_turns=3, claude=claude, caps=CAPS)
 
     assert relative in result.checkout_changed and "new.py" in result.checkout_changed
     assert REVIEW_DIFF_PATH not in result.checkout_changed
@@ -614,7 +665,7 @@ def test_the_review_diff_and_brief_files_alone_are_not_a_checkout_change(sandbox
 
     result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
                         head=sandboxed.base, n=1, runner=rounds.fix_step.LOCAL_RUNNER,
-                        timeout=60, max_turns=3, claude=claude, max_budget_usd=1.0)
+                        timeout=60, max_turns=3, claude=claude, caps=CAPS)
 
     assert result.checkout_changed == ""
 
@@ -622,7 +673,7 @@ def test_the_review_diff_and_brief_files_alone_are_not_a_checkout_change(sandbox
 # ---- stopping: a terminated round kills its reviewers and retries nothing
 
 def test_an_interrupt_from_one_call_starts_no_retry_of_the_others():
-    plan = {name: [broken(name)] for name in lenses.LENS_NAMES}  # each would retry
+    plan = {name: [crashed(name)] for name in lenses.LENS_NAMES}  # each would retry
     inner = Seam(plan, delay=0.5)
 
     def seam(sandbox, prompt, model, **options):
@@ -658,7 +709,8 @@ STOP_DRIVER = textwrap.dedent('''\
             try:
                 rounds.run_round1(sandbox, dispatches, head=sandbox.base, n=1,
                                   runner=fix_step.LOCAL_RUNNER, timeout=300, max_turns=3,
-                                  max_budget_usd=1.0, claude=claude, kept=kept)
+                                  caps=dict.fromkeys(lenses.LENS_NAMES, 1.0),
+                                  claude=claude, kept=kept)
             except Terminated:
                 with open(out, "w", encoding="utf-8") as handle:
                     json.dump(kept, handle)
@@ -783,7 +835,7 @@ def test_a_lens_whose_call_raises_is_retried_then_unavailable_and_the_others_sur
 
 def test_a_raise_on_the_retry_alone_keeps_the_first_attempts_raw_output():
     plan = clean_plan()
-    plan["edge_cases"] = [broken("first")]
+    plan["edge_cases"] = [crashed("first")]
     seam = Raises(plan, "edge_cases", on={1}, error=OSError("disk gone"))
 
     result = run(seam)
@@ -819,8 +871,8 @@ def nested_stdout(lens):
 @pytest.mark.parametrize("reply", [nested_report, nested_stdout], ids=["report", "stdout"])
 def test_a_reply_too_deeply_nested_to_read_is_a_failed_attempt_and_the_others_survive(reply):
     """A RecursionError while reading one reviewer's reply (its R5-FINDINGS
-    line, or its whole stdout) is a failed attempt: retried, then
-    UNAVAILABLE, and the other lenses' results stand."""
+    line, or its whole stdout) is a failed attempt: retried when its cost
+    was read, then UNAVAILABLE, and the other lenses' results stand."""
     plan = clean_plan()
     plan["correctness"] = [good("correctness", finding("correctness"))]
     plan["clarity"] = [reply("clarity")]
@@ -828,7 +880,9 @@ def test_a_reply_too_deeply_nested_to_read_is_a_failed_attempt_and_the_others_su
 
     result = run(seam)
 
-    assert seam.count("clarity") == 2
+    # A payload that cannot be read reports no cost, which counts as the
+    # whole share (rounds.spent_by), so that call is not retried.
+    assert seam.count("clarity") == (2 if reply is nested_report else 1)
     assert result.unavailable == ("clarity",)
     assert result.reasons["clarity"].startswith("raised RecursionError: ")
     assert all(a["failure"].startswith("raised RecursionError: ")
@@ -911,9 +965,164 @@ def test_a_missing_input_or_output_or_an_unusable_cache_count_is_still_unreporte
     assert None in result.usage.values()
 
 
-def test_a_small_share_never_reads_as_zero_dollars():
-    estimate = rounds.RoundEstimate({"clarity": 0.004, "correctness": 2.0}, 2.004)
+# ---- the caps (Rob, 2026-12-01): a retry's cap, no retry on a limit, the spend
 
-    refusal = check_budget(estimate, 1.0)
+def stopped(payload):
+    """A call the CLI ended at one of its own limits, at the exit code the
+    probed budget stop gave (cm-8ap.29's notes, 2026-12-01)."""
+    return ReviewStepRun(FixStepRun(("claude",), 1, json.dumps(payload), ""), 0.1)
 
-    assert "clarity $0.0040" in refusal and "$0.00 " not in refusal
+
+def caps_of(seam, name):
+    return [options["max_budget_usd"] for lens, _, options in seam.calls if lens == name]
+
+
+def test_each_first_call_is_capped_at_its_lenss_share():
+    seam = Seam(clean_plan())
+    caps = {"correctness": 0.5, "edge_cases": 0.6, "provenance": 0.7, "clarity": 0.8}
+
+    result = run(seam, caps=caps)
+
+    assert {name: caps_of(seam, name) for name in FOUR} == {
+        name: [usd] for name, usd in caps.items()}
+    assert [(c["lens"], c["attempt"], c["cap"]) for c in result.calls] == [
+        (name, 1, usd) for name, usd in caps.items()]
+
+
+def test_a_retry_is_capped_at_the_share_less_what_the_first_call_reported():
+    plan = clean_plan()
+    plan["edge_cases"] = [crashed(cost=0.3), good("edge_cases")]
+    seam = Seam(plan)
+
+    result = run(seam)
+
+    assert caps_of(seam, "edge_cases") == [1.0, 0.7]
+    assert result.unavailable == ()
+    assert [(c["attempt"], c["cap"], c["cost"]) for c in result.calls
+            if c["lens"] == "edge_cases"] == [(1, 1.0, 0.3), (2, 0.7, 0.02)]
+
+
+def test_a_crash_that_reported_no_cost_counts_as_its_whole_share_and_is_not_retried():
+    plan = clean_plan()
+    plan["clarity"] = [broken("silent")]
+    seam = Seam(plan)
+
+    result = run(seam)
+
+    assert seam.count("clarity") == 1
+    assert result.unavailable == ("clarity",)
+    assert result.reasons["clarity"] == (
+        "exit 1, and no retry: of the lens's $1.0000 share the first call reported no "
+        "cost, so counts as all of it, which leaves nothing above $0")
+
+
+def test_a_first_call_that_spent_its_whole_share_is_not_retried():
+    plan = clean_plan()
+    plan["clarity"] = [crashed(cost=1.0)]
+    seam = Seam(plan)
+
+    result = run(seam)
+
+    assert seam.count("clarity") == 1
+    assert result.reasons["clarity"] == (
+        "exit 1, and no retry: of the lens's $1.0000 share the first call spent $1.0000, "
+        "which leaves nothing above $0")
+
+
+def test_a_call_that_never_started_leaves_the_whole_share_for_the_retry():
+    never = ReviewStepRun(FixStepRun(("claude",), None, "", "no such file"), 0.0)
+    plan = clean_plan()
+    plan["clarity"] = [never, good("clarity")]
+    seam = Seam(plan)
+
+    run(seam)
+
+    assert caps_of(seam, "clarity") == [1.0, 1.0]
+
+
+def test_spent_by_counts_nothing_unstarted_the_reported_cost_or_the_whole_cap():
+    never = ReviewStepRun(FixStepRun(("claude",), None, "", ""), 0.0)
+
+    assert rounds.spent_by(None, 2.0) == 0.0
+    assert rounds.spent_by(never, 2.0) == 0.0
+    assert rounds.spent_by(crashed(cost=0.25), 2.0) == 0.25
+    assert rounds.spent_by(broken(), 2.0) == 2.0
+
+
+@pytest.mark.parametrize(("payload", "named"), [
+    (claude_payloads.real_max_turns(cost=0.4), "turn limit reached"),
+    (claude_payloads.real_max_budget(cost=1.3), "budget cap reached"),
+], ids=["max-turns", "max-budget"])
+def test_a_call_stopped_at_its_own_limit_is_unavailable_at_once_and_not_retried(payload, named):
+    plan = clean_plan()
+    plan["correctness"] = [stopped(payload), good("correctness")]
+    seam = Seam(plan)
+
+    result = run(seam)
+
+    assert seam.count("correctness") == 1
+    assert result.unavailable == ("correctness",)
+    assert result.reasons["correctness"] == (
+        f"{named}, so it was not retried: a call stopped at its own limit is never retried")
+    [call] = [c for c in result.calls if c["lens"] == "correctness"]
+    assert call["stop"] == ("max_turns" if named.startswith("turn") else "max_budget")
+
+
+def spend_of(plan, caps=None):
+    result = run(Seam(plan), caps=caps or CAPS)
+    caps_plan = rounds.RoundCaps(10.0, HEADROOM, dict(caps or CAPS), floors().per_lens)
+    return result, rounds.round1_spend(result, caps_plan, floors())
+
+
+def test_an_overshoot_above_the_lenss_headroom_marks_the_spend_degraded():
+    plan = clean_plan()
+    plan["clarity"] = [stopped(claude_payloads.real_max_budget(cost=2.0))]  # $1 over a $1 cap
+
+    _, spend = spend_of(plan)
+
+    [call] = [c for c in spend["calls"] if c["lens"] == "clarity"]
+    assert call == {"lens": "clarity", "attempt": 1, "model": "model-cheap", "cap": 1.0,
+                    "cost": 2.0, "stop": "max_budget", "overshoot": 1.0, "headroom": 0.92}
+    assert spend["degraded"] is True
+    assert spend["why"] == ("clarity attempt 1 overshot its $1.0000 cap by $1.0000, over its "
+                            "$0.9200 headroom")
+    assert spend["totals"] == {"remaining_usd": 10.0, "headroom_usd": pytest.approx(7.82),
+                               "caps_usd": 4.0, "cost_usd": pytest.approx(2.0 + 3 * 0.02),
+                               "overshoot_usd": 1.0}
+    assert spend["estimate"] == {"total_usd": floors().total_usd,
+                                 "per_lens": floors().per_lens}
+    assert spend["caps"] == CAPS and spend["headroom"] == HEADROOM
+
+
+def test_an_overshoot_within_the_headroom_is_not_degraded():
+    plan = clean_plan()
+    plan["correctness"] = [stopped(claude_payloads.real_max_budget(cost=3.2))]  # $2.20 < $2.30
+
+    _, spend = spend_of(plan)
+
+    [call] = [c for c in spend["calls"] if c["lens"] == "correctness"]
+    assert call["overshoot"] == pytest.approx(2.2) and call["headroom"] == 2.30
+    assert spend["degraded"] is False and spend["why"] is None
+
+
+def test_a_budget_stop_that_reported_no_cost_is_degraded_as_unknown():
+    payload = claude_payloads.real_max_budget()
+    del payload["total_cost_usd"]
+    plan = clean_plan()
+    plan["provenance"] = [stopped(payload)]
+
+    _, spend = spend_of(plan)
+
+    assert spend["degraded"] is True
+    assert spend["why"] == ("provenance attempt 1 stopped at its $1.0000 cap and reported no "
+                            "cost, so its overshoot is unknown")
+
+
+def test_only_a_budget_stop_has_an_overshoot():
+    plan = clean_plan()
+    plan["edge_cases"] = [stopped(claude_payloads.real_max_turns(cost=5.0))]
+
+    _, spend = spend_of(plan)
+
+    assert [c["overshoot"] for c in spend["calls"]] == [None] * 4
+    assert spend["degraded"] is False and spend["totals"]["overshoot_usd"] == 0

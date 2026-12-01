@@ -64,9 +64,11 @@ def _git(repo, *args):
                           text=True).stdout.strip()
 
 
-def gate_config(*, steps=None, suite=PYTEST, accepted=(), tiers=None):
+def gate_config(*, steps=None, suite=PYTEST, accepted=(), tiers=None, per_run=None):
     steps = {"check": f"{sys.executable} -c pass"} if steps is None else steps
     lines = ["", "gate:"]
+    if per_run is not None:
+        lines += [f"  per_run_ceiling_usd: {per_run}"]
     if tiers is not None:
         lines += ["  tiers:"] + [f"    {lens}:\n      review: {tier}"
                                  for lens, tier in tiers.items()]
@@ -104,20 +106,19 @@ def repo(tmp_path):
 
 def configure(root, *, steps=None, suite=PYTEST, per_run=None, accepted=(), tiers=None,
               models=None):
-    """Write the gate block (and, with `per_run`, a planted per-run ceiling;
-    with `tiers`, gate.tiers' review tier per lens; with `models`, the
-    models block's ids by tier) into the scaffolded config."""
+    """Write the gate block (and, with `per_run`, a planted
+    gate.per_run_ceiling_usd; with `tiers`, gate.tiers' review tier per lens;
+    with `models`, the models block's ids by tier) into the scaffolded
+    config. Without `per_run` the gate's ceiling is the default, $15 (Rob,
+    2026-12-01)."""
     path = root / ".curamoir" / "curamoir.yaml"
     text = path.read_text(encoding="utf-8").split("\ngate:\n")[0]
-    text += gate_config(steps=steps, suite=suite, accepted=accepted, tiers=tiers)
+    text += gate_config(steps=steps, suite=suite, accepted=accepted, tiers=tiers,
+                        per_run=per_run)
     for tier, model in (models or {}).items():
         line = f"  {tier}: {SCAFFOLD_MODELS[tier]}\n"
         assert line in text
         text = text.replace(line, f"  {tier}: {model}\n")
-    if per_run is not None:
-        # The scaffold's ceiling, $5 since cm-8ap.29 (Rob, 2026-12-01).
-        assert "per_run_ceiling_usd: 5\n" in text
-        text = text.replace("per_run_ceiling_usd: 5\n", f"per_run_ceiling_usd: {per_run}\n")
     path.write_text(text, encoding="utf-8")
 
 
@@ -406,8 +407,8 @@ def test_a_clean_run_records_both_rounds_and_the_raw_output_and_exits_0(
 
     raw = repo / ".curamoir" / "state" / "r5" / BEAD / "round-2"
     assert sorted(p.name for p in raw.iterdir()) == sorted(
-        f"{lens}-1.{kind}" for lens in ("correctness", "edge_cases", "provenance", "clarity")
-        for kind in ("report.md", "payload.json"))
+        [f"{lens}-1.{kind}" for lens in ("correctness", "edge_cases", "provenance", "clarity")
+         for kind in ("report.md", "payload.json")] + ["spend.json"])
     assert "R5-FINDINGS" in (raw / "correctness-1.report.md").read_text(encoding="utf-8")
 
     assert sorted(c["lens"] for c in made) == ["clarity", "correctness", "edge_cases",
@@ -428,17 +429,89 @@ def test_a_clean_run_records_both_rounds_and_the_raw_output_and_exits_0(
     assert_no_run_directory(repo)
 
 
+#: One turn's headroom at the shipped prices (budget.turn_headroom): the
+#: three deep lenses on claude-opus-5, clarity on claude-sonnet-5.
+HEADROOM = {"correctness": 2.30, "edge_cases": 2.30, "provenance": 2.30, "clarity": 0.92}
+
+
+def spend_file(repo):
+    return json.loads((repo / ".curamoir" / "state" / "r5" / BEAD / "round-2" / "spend.json")
+                      .read_text(encoding="utf-8"))
+
+
 @needs_ast_grep
-def test_every_reviewer_call_is_capped_at_an_equal_share_of_what_remains(
+def test_every_reviewer_call_is_capped_at_its_share_after_the_headroom(
         repo, capsys, reviewers, sandbox):
-    """cm-8ap.29's interim gate cap (gate_job._interim_call_cap): with the
-    scaffold's $5 per-run ceiling and an empty month, each of the four
-    reviewers is started with `--max-budget-usd` $1.25. The gate's own caps
-    (the headroom, the retry's remainder) replace it."""
+    """Rob, 2026-12-01: with the default $15 gate.per_run_ceiling_usd and an
+    empty month, $7.82 of headroom (3 x $2.30 + $0.92) is reserved and each
+    of the four reviewers is started with `--max-budget-usd` $1.795, a
+    quarter of the $7.18 left. The spend is written beside the record and
+    summarised on the state line."""
     code, line, err = gate(repo, capsys)
 
     assert code == runner.EXIT_SUCCESS and line["state"] == "REVIEWED", err
-    assert sorted(call["cap"] for call in calls(reviewers)) == ["1.2500"] * 4
+    assert sorted(call["cap"] for call in calls(reviewers)) == ["1.7950"] * 4
+    spend = line["round1"]["spend"]
+    assert spend["caps"] == dict.fromkeys(HEADROOM, 1.795) and spend["degraded"] is False
+    assert spend["headroom"] == {name: pytest.approx(usd) for name, usd in HEADROOM.items()}
+    saved = spend_file(repo)
+    assert saved["degraded"] is False and saved["why"] is None
+    assert [(c["lens"], c["attempt"], c["cap"], c["stop"]) for c in saved["calls"]] == [
+        (name, 1, 1.795, None) for name in ("correctness", "edge_cases", "provenance",
+                                            "clarity")]
+    assert saved["totals"]["remaining_usd"] == 15
+    assert saved["estimate"]["total_usd"] == pytest.approx(line["round1"]["estimate_usd"])
+    assert "degraded" not in err
+
+
+@needs_ast_grep
+def test_an_overshoot_past_the_headroom_is_degraded_on_the_state_line_and_in_spend_json(
+        repo, capsys, reviewers, sandbox):
+    """clarity stopped at its $1.795 cap having spent $3.00: $1.205 over it,
+    past its $0.92 headroom."""
+    found = payloads()
+    found["clarity"] = claude_payloads.real_max_budget(cost=3.0, model="claude-sonnet-5")
+    reviewers.install(found)
+
+    code, line, err = gate(repo, capsys)
+
+    assert code == runner.EXIT_SUCCESS and line["state"] == "REVIEWED", err
+    assert line["round1"]["spend"]["degraded"] is True
+    assert line["round1"]["unavailable"] == ["clarity"]
+    assert len([c for c in calls(reviewers) if c["lens"] == "clarity"]) == 1  # not retried
+    saved = spend_file(repo)
+    [clarity] = [c for c in saved["calls"] if c["lens"] == "clarity"]
+    assert clarity["stop"] == "max_budget" and clarity["overshoot"] == pytest.approx(1.205)
+    why = ("clarity attempt 1 overshot its $1.7950 cap by $1.2050, over its $0.9200 "
+           "headroom")
+    assert saved["degraded"] is True and saved["why"] == why
+    assert f"round 1's spend is degraded ({why})" in err
+
+
+@needs_ast_grep
+def test_an_overshoot_within_the_headroom_is_not_degraded(repo, capsys, reviewers, sandbox):
+    found = payloads()
+    found["clarity"] = claude_payloads.real_max_budget(cost=2.5, model="claude-sonnet-5")
+    reviewers.install(found)
+
+    code, line, err = gate(repo, capsys)
+
+    assert code == runner.EXIT_SUCCESS, err
+    assert line["round1"]["spend"]["degraded"] is False
+    assert spend_file(repo)["degraded"] is False and "degraded" not in err
+
+
+@needs_ast_grep
+def test_a_reviewer_stopped_at_its_turn_limit_is_called_once(repo, capsys, reviewers, sandbox):
+    found = payloads()
+    found["correctness"] = claude_payloads.real_max_turns(cost=1.0)
+    reviewers.install(found)
+
+    code, line, err = gate(repo, capsys)
+
+    assert code == runner.EXIT_SUCCESS, err
+    assert line["round1"]["unavailable"] == ["correctness"]
+    assert len([c for c in calls(reviewers) if c["lens"] == "correctness"]) == 1
 
 
 @needs_ast_grep
@@ -569,7 +642,12 @@ def test_an_over_budget_round_is_refused_with_the_budget_verdict_before_any_disp
 
     assert code == runner.EXIT_REFUSED and "refused (budget)" in err
     assert line["state"] == "BUDGET" and line["verdict"] is None
-    assert "over the $0.01 remaining" in line["reason"]
+    assert line["reason"].startswith(
+        "round 1 may spend $0.01, less $7.82 reserved as one turn's headroom per call "
+        "(correctness $2.3000, edge_cases $2.3000, provenance $2.3000, clarity $0.9200), "
+        "which leaves each lens a share of $0.0000; share against one-pass estimate: "
+        "correctness $0.0000 < $")
+    assert line["reason"].endswith("nothing was dispatched")
     saved = record_of(repo)
     assert saved["verdict"]["state"] == "BUDGET"
     assert saved["verdict"]["head_sha"] == _git(repo, "rev-parse", "HEAD")
@@ -799,7 +877,8 @@ def test_a_brief_over_the_single_argument_limit_reaches_every_reviewer_as_a_file
         repo, capsys, reviewers, sandbox, tmp_path):
     """Linux refuses one argv string over 128 KiB (E2BIG): a brief that size
     embedded in the prompt would fail every call to start."""
-    configure(repo, per_run=10)  # the brief's bytes count in the estimate
+    # The brief's bytes count in the estimate: about $0.66 per deep lens,
+    # under the default $15 ceiling's $1.795 share.
     text = "Add the limit.\n" + "x" * (200 << 10) + "\n"
     brief = tmp_path / "brief.md"
     brief.write_text(text, encoding="utf-8")
@@ -879,8 +958,8 @@ def test_under_warn_the_months_remainder_does_not_bound_round_1(
         repo, capsys, reviewers, sandbox):
     """With on_ceiling: warn the job guard lets the run through near the
     monthly ceiling, and so does the pre-check: only the per-run ceiling
-    ($5) bounds round 1, not what is left of the month ($0.10 of $15), and
-    a notice says the monthly ceiling is passed."""
+    ($15, gate.per_run_ceiling_usd) bounds round 1, not what is left of the
+    month ($0.10 of $15), and a notice says the monthly ceiling is passed."""
     set_on_ceiling(repo, "warn")
     spend(repo, 1_490_000)
 
@@ -888,8 +967,8 @@ def test_under_warn_the_months_remainder_does_not_bound_round_1(
 
     assert code == runner.EXIT_SUCCESS and line["state"] == "REVIEWED", err
     assert ("the $15.00 monthly ceiling is passed, or would be by this run (month-to-date "
-            "$14.90); budget.on_ceiling is warn, so only the $5.00 per-run ceiling bounds "
-            "round 1") in err
+            "$14.90); budget.on_ceiling is warn, so only the $15.00 per-run ceiling "
+            "(gate.per_run_ceiling_usd) bounds round 1") in err
     assert len(calls(reviewers)) == 4
 
 
@@ -898,7 +977,7 @@ def test_under_warn_a_month_over_its_ceiling_leaves_the_per_run_ceiling(repo):
 
     (found, notices) = remaining(repo, "warn")
 
-    assert found == (5, None)
+    assert found == (15, None)
     assert len(notices) == 1 and "monthly ceiling is passed" in notices[0]
 
 
@@ -921,14 +1000,17 @@ def test_under_pause_a_month_at_or_over_its_ceiling_is_refused_saying_so(repo, t
     assert why == (f"month-to-date spend ${spent:.2f} is already at or over the $15.00 "
                    "monthly ceiling")
     estimate = rounds.RoundEstimate({"clarity": 0.5}, 0.5)
-    refusal = rounds.check_budget(estimate, left, exhausted=why)
-    assert refusal == (f"round 1 is estimated at $0.50 (clarity $0.5000), but {why}; nothing "
-                       "was dispatched")
-    assert "-" not in refusal.replace("month-to-date", "")
+    refusal = rounds.plan_caps(estimate, left, {"clarity": 0.92}, exhausted=why).refusal
+    assert refusal == (f"round 1 may spend $0.00 ({why}), less $0.92 reserved as one turn's "
+                       "headroom per call (clarity $0.9200), which leaves each lens a share "
+                       "of $0.0000; share against one-pass estimate: clarity $0.0000 < "
+                       "$0.5000; a share under its estimate cannot pay for one pass, so "
+                       "nothing was dispatched")
+    assert "-" not in refusal.replace("month-to-date", "").replace("one-pass", "")
 
 
 def test_a_month_under_its_ceiling_by_more_than_a_run_leaves_the_per_run_ceiling(repo):
-    assert remaining(repo, "pause") == ((5, None), [])
+    assert remaining(repo, "pause") == ((15, None), [])
 
 
 @pytest.mark.parametrize("on_ceiling", ["pause", "warn"])
@@ -942,7 +1024,7 @@ def test_a_month_that_cannot_be_totalled_leaves_the_per_run_ceiling(repo, on_cei
                              at=now, model="mystery-model", input_tokens=10,
                              output_tokens=10)
 
-    assert remaining(repo, on_ceiling) == ((5, None), [])
+    assert remaining(repo, on_ceiling) == ((15, None), [])
 
 
 def test_one_raw_file_that_cannot_be_encoded_does_not_stop_the_others(tmp_path):

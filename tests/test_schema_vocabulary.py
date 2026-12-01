@@ -120,7 +120,9 @@ def test_the_gate_defaults_round_trip():
     assert gate["test_paths"] == ["tests"] and gate["test_excludes"] == []
     assert {lens: tier["review"] for lens, tier in gate["tiers"].items()} == {
         "correctness": "deep", "edge_cases": "deep", "provenance": "deep", "clarity": "cheap"}
-    assert gate["review"] == {"max_turns": 40, "timeout_seconds": 1200}
+    # max_turns 80 and the gate's own $15 per-run ceiling: Rob, 2026-12-01.
+    assert gate["review"] == {"max_turns": 80, "timeout_seconds": 1200}
+    assert gate["per_run_ceiling_usd"] == 15
     assert gate["worktrees"] == {"max_parallel": 2}
 
 
@@ -162,6 +164,10 @@ def test_accepted_skips_is_a_list_of_strings():
     ({"tiers": {"excellence": {"review": "deep"}}}, "gate.tiers.excellence"),
     ({"review": {"max_turns": 0}}, "gate.review.max_turns"),
     ({"review": {"timeout_seconds": 1.5}}, "gate.review.timeout_seconds"),
+    ({"per_run_ceiling_usd": -1}, "gate.per_run_ceiling_usd"),
+    ({"per_run_ceiling_usd": float("nan")}, "gate.per_run_ceiling_usd"),
+    ({"per_run_ceiling_usd": "15"}, "gate.per_run_ceiling_usd"),
+    ({"per_run_ceiling_usd": True}, "gate.per_run_ceiling_usd"),
 ])
 def test_a_bad_gate_value_is_refused_by_key(given, key):
     with pytest.raises(ConfigError) as caught:

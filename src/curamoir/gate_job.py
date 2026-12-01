@@ -67,7 +67,25 @@ guard does (``_remaining``). With ``pause`` round 1 may spend the per-run
 ceiling or what is left of the month, whichever is smaller, never below $0;
 a month already at or over its ceiling is refused saying so. With ``warn``
 the month's remainder is not applied, only the per-run ceiling, and a
-notice says the monthly ceiling is passed.
+notice says the monthly ceiling is passed. The per-run ceiling is the
+gate's own, ``gate.per_run_ceiling_usd`` (Rob, 2026-12-01), which is also
+the job guard's estimate for a gate run (job_guard.PER_RUN_ESTIMATE_KEYS);
+``budget.per_run_ceiling_usd`` is the sweep's.
+
+**The caps** (Rob, 2026-12-01, cm-8ap.29). Every reviewer call has a hard
+cap, ``claude --max-budget-usd``, which the CLI checks after each turn, so a
+call can overshoot it by one turn. From what round 1 may spend, one turn's
+headroom per lens (budget.turn_headroom of its model) is reserved, and the
+rest is split equally: each lens's cap. The round is refused BUDGET, with a
+BUDGET verdict and nothing dispatched, when a share is under that lens's
+one-pass estimate (rounds.plan_caps). A retry, for a crash or a report that
+cannot be used, gets only what is left of its lens's share; a call stopped
+at its turn limit or its cap is never retried (rounds.run_round1). Each
+call's cap, cost, stop and overshoot are written beside the record as
+``round-2/spend.json`` (rounds.round1_spend), and the state line's
+``round1.spend`` carries the caps, the headroom and ``degraded``: true when
+a call overshot its cap by more than its lens's headroom, which the run's
+sentence then names.
 
 **The ledger line** (Rob, 2026-11-30). It names ``models.deep``, its token
 counts are summed over every reviewer call and ``cost_usd`` is the sum of the
@@ -118,6 +136,8 @@ CLAUDE = None
 SUITE = "suite"
 #: Round 1's number in the record: round 0 is the first.
 REVIEW_ROUND = 2
+#: Round 1's spend file, beside its raw output in round-2/.
+SPEND_NAME = "spend.json"
 #: How much of each stream a round-0 step keeps (the record keeps the last
 #: record.PREFLIGHT_TAIL_CHARS characters), and the output past which a step
 #: is killed, as green_gate bounds a test run.
@@ -467,9 +487,13 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
         _fail(run, state, f"round 1's clone could not be made: {error}")
     # Built (and size-checked) in _prepare, naming the files written above.
     dispatches = settings["dispatches"]
-    estimate = rounds.estimate_round1(dispatches, given_bytes, settings["prices"])
-    remaining, exhausted = _remaining(run, config, settings["prices"], notice)
-    over = rounds.check_budget(estimate, remaining, exhausted=exhausted)
+    prices = settings["prices"]
+    estimate = rounds.estimate_round1(dispatches, given_bytes, prices)
+    remaining, exhausted = _remaining(run, config, prices, notice)
+    # Every model was priced in _prepare, so turn_headroom cannot raise here.
+    headroom = {d.lens.name: budget.turn_headroom(prices, d.model) for d in dispatches}
+    plan = rounds.plan_caps(estimate, remaining, headroom, exhausted=exhausted)
+    over = plan.refusal
     if over is not None:
         try:
             record.set_verdict(repo, bead, "BUDGET", tree_sha=_tree(repo, head), head_sha=head,
@@ -490,8 +514,7 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
         result = rounds.run_round1(review, dispatches, head=head, n=REVIEW_ROUND,
                                    runner=run.runner, timeout=review_options["timeout_seconds"],
                                    max_turns=review_options["max_turns"],
-                                   max_budget_usd=_interim_call_cap(remaining, dispatches),
-                                   claude=CLAUDE, kept=kept)
+                                   caps=plan.caps, claude=CLAUDE, kept=kept)
     except BaseException:
         # Stopped (Terminated, ^C): the round killed its running calls; the
         # attempts that finished were paid for, so their output is kept.
@@ -501,10 +524,12 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
     run.unnote(*(LEDGER_COST_FIELDS - fields.keys()))
     run.note(**fields)
     settings["ledger"] = fields
-    state["round1"] = _round1_state(result, estimate)
+    spend = rounds.round1_spend(result, plan, estimate)
+    state["round1"] = _round1_state(result, estimate, spend)
     # Before the round is appended, so a failed append keeps the reviewers'
-    # paid-for output (the merge can be made again from it).
+    # paid-for output (the merge can be made again from it) and its spend.
     _write_raw(settings["path"].parent, result.raw, notice)
+    _write_spend(settings["path"].parent, spend, notice)
     try:
         record.append_round(repo, bead, result.round)
     except record.RecordError as error:
@@ -515,6 +540,8 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
                 f"{len(merge['deferred'])} deferred; recorded in {state['record']}")
     if result.checkout_changed:
         sentence += f"; a reviewer changed its checkout ({result.checkout_changed})"
+    if spend["degraded"]:
+        sentence += f"; round 1's spend is degraded ({spend['why']})"
     state.update(state="REVIEWED", reason=None)
     run.succeeded(sentence, **fields)
 
@@ -547,7 +574,7 @@ def ledger_fields(result, model) -> dict:
     return fields
 
 
-def _round1_state(result, estimate) -> dict:
+def _round1_state(result, estimate, spend) -> dict:
     lenses_ = {}
     for name, entry in result.round["lenses"].items():
         counts = dict.fromkeys(SEVERITIES, 0)
@@ -562,7 +589,9 @@ def _round1_state(result, estimate) -> dict:
             "tokens": {name: result.usage.get(name) for name in TOKEN_FIELDS},
             "lenses": lenses_, "fix_list": len(merge["fix_list"]),
             "deferred": len(merge["deferred"]), "unavailable": list(result.unavailable),
-            "checkout_changed": result.checkout_changed}
+            "checkout_changed": result.checkout_changed,
+            "spend": {"caps": spend["caps"], "headroom": spend["headroom"],
+                      "degraded": spend["degraded"]}}
 
 
 def _write_raw(directory: Path, raw: dict, notice) -> None:
@@ -598,35 +627,33 @@ def _write_raw(directory: Path, raw: dict, notice) -> None:
                + "; ".join(skipped))
 
 
-def _interim_call_cap(remaining, dispatches):
-    """INTERIM (cm-8ap.29, until the gate's own caps replace it): each
-    reviewer call's `--max-budget-usd`, an equal share of what round 1 may
-    spend (_remaining), the same for a retry. It makes every reviewer call
-    capped now that fix_step requires a cap. It does not yet reserve the
-    turn headroom (budget.turn_headroom) or give a retry only what is left
-    of its lens's share; Rob's rulings of 2026-12-01 for the gate are the
-    next task's. The pre-check has passed by now, so `remaining` covers a
-    priced estimate above $0; a share that is not above $0 makes the call
-    raise ValueError, which the round records as a failed attempt. With a
-    retry given the full share again, a round can spend up to about twice
-    what remains, plus a turn's overshoot per call: no real gate run is to
-    be made with it."""
-    return remaining / max(1, len(dispatches))
+def _write_spend(directory: Path, spend: dict, notice) -> None:
+    """Round 1's spend (rounds.round1_spend) as ``round-2/spend.json``,
+    beside the raw output (module docstring, "The caps"). One that cannot be
+    written is a notice; the round stands."""
+    target = directory / f"round-{REVIEW_ROUND}" / SPEND_NAME
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(spend, indent=2, sort_keys=True) + "\n",
+                          encoding="utf-8")
+    except OSError as error:
+        notice(f"round 1's spend could not be written to {target}: {error}")
 
 
 def _remaining(run, config, prices, notice):
     """What round 1 may spend, as (dollars, why nothing remains or None),
     following ``budget.on_ceiling`` as the job's budget guard does (module
-    docstring, "The budget pre-check"). The per-run ceiling always bounds
-    it. With ``pause``, so does the month's remainder when it is smaller,
-    clamped at $0, and a month at or over its ceiling comes with the
-    sentence that says so. With ``warn`` the month is not applied, and when
-    its remainder is below the per-run ceiling (the guard's own warning
-    point) a notice says the monthly ceiling is passed. A month that cannot
-    be totalled (a ledger naming a model the table does not price) leaves
-    the per-run ceiling alone, as before."""
+    docstring, "The budget pre-check"). The gate's per-run ceiling,
+    ``gate.per_run_ceiling_usd`` (Rob, 2026-12-01), always bounds it. With
+    ``pause``, so does the month's remainder when it is smaller, clamped at
+    $0, and a month at or over its ceiling comes with the sentence that says
+    so. With ``warn`` the month is not applied, and when its remainder is
+    below the per-run ceiling (the guard's own warning point) a notice says
+    the monthly ceiling is passed. A month that cannot be totalled (a ledger
+    naming a model the table does not price) leaves the per-run ceiling
+    alone, as before."""
     ceilings = config["budget"]
-    per_run, monthly = ceilings["per_run_ceiling_usd"], ceilings["monthly_ceiling_usd"]
+    per_run, monthly = config["gate"]["per_run_ceiling_usd"], ceilings["monthly_ceiling_usd"]
     try:
         spent = budget.month_to_date(run.ledger, prices, run.now()).usd
     except budget.UnknownModel:
@@ -637,7 +664,7 @@ def _remaining(run, config, prices, notice):
     if ceilings["on_ceiling"] == "warn":
         notice(f"the ${monthly:.2f} monthly ceiling is passed, or would be by this run "
                f"(month-to-date ${spent:.2f}); budget.on_ceiling is warn, so only the "
-               f"${per_run:.2f} per-run ceiling bounds round 1")
+               f"${per_run:.2f} per-run ceiling (gate.per_run_ceiling_usd) bounds round 1")
         return per_run, None
     if left <= 0:
         return 0.0, (f"month-to-date spend ${spent:.2f} is already at or over the "

@@ -163,7 +163,15 @@ DEFAULTS = {
             "provenance": {"review": "deep"},
             "clarity": {"review": "cheap"},
         },
-        "review": {"max_turns": 40, "timeout_seconds": 1200},
+        # max_turns 80 (Rob, 2026-12-01, cm-8ap.29): the one real gate run's
+        # correctness reviewer reached 40 turns twice with no report; a call
+        # stopped at its turn limit is never retried.
+        "review": {"max_turns": 80, "timeout_seconds": 1200},
+        # The gate's own per-run ceiling (Rob, 2026-12-01, cm-8ap.29): round 1's
+        # pre-check, its per-lens caps and the job guard's estimate for the
+        # gate. budget.per_run_ceiling_usd keeps serving the sweep; the monthly
+        # ceiling is shared.
+        "per_run_ceiling_usd": 15,
     },
     "sweep": {
         "max_open_prs": 3,
@@ -265,6 +273,7 @@ SCHEMA = {
         "tiers": {lens: {"review": ("deep", "cheap")}
                   for lens in ("correctness", "edge_cases", "provenance", "clarity")},
         "review": {"max_turns": MAX_REVIEW_TURNS, "timeout_seconds": TIMEOUT_SECONDS},
+        "per_run_ceiling_usd": NUMBER,
     },
     "sweep": {
         "max_open_prs": COUNT, "max_files_per_pr": COUNT,

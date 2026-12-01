@@ -48,8 +48,9 @@ repository code: the guard rules are read by ast-grep, and the test files by
 ``ast``.
 
 Round 1 (R5-R2, R5-R3, R5-R9, E5-R24) is at the end of this module: the
-lens prompts, the budget pre-check made before any dispatch, the four
-reviewers run at once, and their findings merged deterministically. The fix
+lens prompts, the budget pre-check and each lens's hard cap made before any
+dispatch (plan_caps), the four reviewers run at once, and their findings
+merged deterministically. The fix
 rounds and the loop are the gate job's.
 """
 
@@ -817,6 +818,9 @@ class Round1:
     unavailable: tuple
     checkout_changed: str
     reasons: dict = field(default_factory=dict)
+    #: Every call's spend, in lens then attempt order: {lens, attempt, model,
+    #: cap, cost, stop} (round1_spend reads it).
+    calls: tuple = ()
 
 
 def review_prompt(lens, *, bead, base, head, diff_path, brief_path=None) -> str:
@@ -958,14 +962,15 @@ def estimate_round1(dispatches, diff_bytes, prices, *, output_allowance_tokens=O
     assumption A5): each reviewer reads its prompt and the files it is given
     (`diff_bytes`: the diff's bytes plus the brief file's, which the caller
     adds; bytes over `chars_per_token`) and writes `output_allowance_tokens`.
-    It prices ONE attempt per lens: a retry (R5-R9) can add up to one more
-    attempt's spend per lens, which the pre-check does not count.
+    It prices ONE attempt per lens.
 
-    This is an estimate and nothing more. It cannot stop a running round
-    (max_turns and the timeout bound that), and it ignores the tokens of the
-    files a reviewer reads and of its turns' re-reads; the one real run
-    measures how far it is from the payload's cost (A5). UnknownModel
-    propagates: the caller refuses a round it cannot price."""
+    This is an estimate and nothing more, and since cm-8ap.29 it is a floor,
+    not the bound (Rob, 2026-12-01): plan_caps refuses a round whose per-lens
+    share is under it, and each call's hard cap is what bounds the spend.
+    It ignores the tokens of the files a reviewer reads and of its turns'
+    re-reads: the one real run spent 7.6 times it, so it is kept as A5's
+    telemetry (round1_spend). UnknownModel propagates: the caller refuses a
+    round it cannot price."""
     per_lens = {}
     for d in dispatches:
         tokens_in = math.ceil((len(d.prompt.encode("utf-8")) + diff_bytes) / chars_per_token)
@@ -979,19 +984,64 @@ def _share(usd):
     return "<$0.0001" if 0 < usd < 0.0001 else f"${usd:.4f}"
 
 
-def check_budget(estimate, remaining_usd, *, exhausted=None):
-    """A refusal sentence when the estimate is over what remains, else None.
-    The caller runs this before run_round1, so a refused round dispatches
-    nothing. `exhausted`, when given, says why nothing remains (the month
-    already at or over its ceiling) and replaces the remaining figure in
-    the sentence, which then never shows a negative amount."""
-    if estimate.total_usd <= remaining_usd:
-        return None
-    shares = ", ".join(f"{name} {_share(usd)}" for name, usd in estimate.per_lens.items())
-    limit = (f"but {exhausted}" if exhausted
-             else f"over the ${max(remaining_usd, 0):.2f} remaining")
-    return (f"round 1 is estimated at ${estimate.total_usd:.2f} ({shares}), {limit}; "
-            "nothing was dispatched")
+@dataclass(frozen=True)
+class RoundCaps:
+    """Round 1's spend plan (plan_caps): what it may spend, the turn
+    headroom reserved per lens, each lens's cap (its equal share of the
+    rest), each lens's one-pass estimate (the floor), and the refusal
+    sentence, or None when every share covers its floor."""
+
+    remaining_usd: float
+    headroom: dict
+    caps: dict
+    floors: dict
+    refusal: object = None
+
+    @property
+    def headroom_usd(self) -> float:
+        return sum(self.headroom.values())
+
+
+def plan_caps(estimate, remaining_usd, headroom, *, exhausted=None) -> RoundCaps:
+    """Round 1's per-lens hard caps, and whether the round may run at all
+    (E5-R24 as ruled by Rob, 2026-12-01, cm-8ap.29). The caller runs this
+    before run_round1, so a refused round dispatches nothing.
+
+    `headroom` is each lens's call's worst single turn (budget.turn_headroom
+    of the lens's model): `--max-budget-usd` is checked after each turn, so
+    a call can spend up to one more turn past its cap, and that much is set
+    aside below what remains. The rest, the pool, is split equally between
+    the lenses: each lens's cap. One headroom per lens covers its retry too,
+    since a retry follows only a call that did not stop at its cap
+    (run_round1), which overshot nothing.
+
+    The round is refused when any lens's share is under its one-pass
+    estimate (`estimate.per_lens`, kept as the floor: a share that cannot
+    pay for one pass at the estimate's own figures would stop the reviewer
+    before it could report), or is not above $0 (no call can be started
+    with no cap). The estimate is a floor and nothing more: the caps are
+    what bound the spend. `exhausted`, when given, says why nothing remains
+    (the month already at or over its ceiling), and the sentence names it
+    beside the $0.00; no figure in it is ever negative."""
+    names = list(estimate.per_lens)
+    reserved = sum(headroom[name] for name in names)
+    pool = remaining_usd - reserved
+    share = round(pool / max(1, len(names)), 4)
+    caps = dict.fromkeys(names, share)
+    floors = dict(estimate.per_lens)
+    if share > 0 and all(share >= floors[name] for name in names):
+        return RoundCaps(remaining_usd, dict(headroom), caps, floors)
+    shown = max(share, 0.0)
+    spendable = f"${max(remaining_usd, 0):.2f}" + (f" ({exhausted})" if exhausted else "")
+    reserves = ", ".join(f"{name} {_share(headroom[name])}" for name in names)
+    against = ", ".join(
+        f"{name} {_share(shown)} {'>=' if share > 0 and share >= floors[name] else '<'} "
+        f"{_share(floors[name])}" for name in names)
+    refusal = (f"round 1 may spend {spendable}, less ${reserved:.2f} reserved as one turn's "
+               f"headroom per call ({reserves}), which leaves each lens a share of "
+               f"{_share(shown)}; share against one-pass estimate: {against}; a share under "
+               "its estimate cannot pay for one pass, so nothing was dispatched")
+    return RoundCaps(remaining_usd, dict(headroom), caps, floors, refusal)
 
 
 def _attempt(call, dispatch, lens_name, floor, blocking):
@@ -1153,13 +1203,41 @@ def _lens_entry_of(dispatch, attempts, parsed, runs):
     return entry
 
 
+def spent_by(run, cap):
+    """What one reviewer call counts as having spent against its lens's
+    share, for the retry's cap (Rob, 2026-12-01, cm-8ap.29): $0 when no
+    process was started (run None: the call raised before it launched
+    `claude`, as a refused sandbox or unusable hooks do; or not
+    `run.run.started`), the payload's `total_cost_usd` when it gave a usable
+    one, and otherwise the whole `cap`. WHY the whole cap: a call that
+    started and reported nothing may have spent anything up to it, and a
+    retry given more than is left of the share could take the lens past
+    it; the sweep counts an unreported scan the same way
+    (sweep_job.spent_on)."""
+    if run is None or not run.run.started:
+        return 0.0
+    cost = run.cost_usd()
+    return cost if cost is not None else cap
+
+
 def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_step, runner,
-               timeout, max_turns, max_budget_usd, blocking=findings.BLOCKING_LENSES,
+               timeout, max_turns, caps, blocking=findings.BLOCKING_LENSES,
                floor=findings.DEFAULT_FLOOR, claude=None, kept=None) -> Round1:
     """Dispatch every lens at once on the one HEAD (R5-R2), retry a lens
-    once if its call or its report fails and record it UNAVAILABLE on a
-    second failure (R5-R9), merge the open sets deterministically (R5-R3)
-    and build the round for the record. `run_review` is the tests' seam.
+    once if its call crashed or its report could not be used and record it
+    UNAVAILABLE on a second failure (R5-R9), merge the open sets
+    deterministically (R5-R3) and build the round for the record.
+    `run_review` is the tests' seam.
+
+    The caps (Rob, 2026-12-01, cm-8ap.29). `caps` maps each lens's name to
+    its share (plan_caps), its first call's `--max-budget-usd`. A retry gets
+    that share less what the first call spent (spent_by: an unreported cost
+    counts as the whole share); when nothing above $0 is left, there is no
+    retry and the lens is UNAVAILABLE saying so. A call that stopped at its
+    own turn limit or budget cap (ReviewStepRun.stop_reason) is never
+    retried: it is UNAVAILABLE at once, its reason naming the limit, since
+    the same call at the same HEAD would reach the same limit again. Each
+    call's cap, cost and stop are kept in `Round1.calls` (round1_spend).
 
     A reviewer is read-only. After the round, each call's sandbox snapshot
     (taken before that call started) is compared with the sandbox: git's
@@ -1183,36 +1261,51 @@ def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_s
     (lens name -> list, as Round1.raw), so a caller can still write the
     finished attempts' raw output when the round is stopped.
 
-    `max_budget_usd` is each call's hard cap (fix_step.run_review_step's,
-    required since cm-8ap.29), the same for every lens and for a retry.
-    INTERIM: the caller (gate_job._round1) passes an equal share of what
-    remains of the round's budget; the per-lens share with the retry
-    given only what is left of it, and the headroom reserved by the
-    pre-check, are the next task's (Rob, 2026-12-01)."""
+    """
     started, clock = _now(), time.monotonic()
     calls = _Calls()
     kept = {} if kept is None else kept
 
-    def call(dispatch):
+    def call(dispatch, cap):
         try:
             return run_review(sandbox, dispatch.prompt, dispatch.model, timeout=timeout,
-                              max_turns=max_turns, max_budget_usd=max_budget_usd,
+                              max_turns=max_turns, max_budget_usd=cap,
                               runner=runner, claude=claude, on_start=calls.started)
         finally:
             calls.done()
 
     def review(dispatch):
-        name, attempts, runs, parsed = dispatch.lens.name, [], [], None
+        name, attempts, runs, parsed, why, spend = dispatch.lens.name, [], [], None, None, []
         kept[name] = attempts
-        for _ in range(2):  # the first call, and one retry at the same HEAD
+        share = cap = caps[name]
+        for number in (1, 2):  # the first call, and one retry at the same HEAD
             if calls.stopped:
                 break
-            attempt, parsed, run = _attempt(call, dispatch, name, floor, blocking)
+            attempt, parsed, run = _attempt(lambda d, cap=cap: call(d, cap), dispatch, name,
+                                            floor, blocking)
             attempts.append(attempt)
             runs.append(run)
+            stop = run.stop_reason() if run is not None else None
+            spend.append({"lens": name, "attempt": number, "model": dispatch.model,
+                          "cap": cap, "cost": run.cost_usd() if run is not None else None,
+                          "stop": stop})
             if parsed:
                 break
-        return name, attempts, runs, parsed
+            if stop is not None:
+                why = (f"{attempt['failure']}, so it was not retried: a call stopped at its "
+                       "own limit is never retried")
+                break
+            if number == 1:
+                spent = spent_by(run, cap)
+                cap = round(share - spent, 4)
+                if cap <= 0:
+                    what = (f"spent ${spent:.4f}" if run is not None and run.cost_usd()
+                            is not None else "reported no cost, so counts as all of it")
+                    why = (f"{attempt['failure']}, and no retry: of the lens's "
+                           f"{_share(share)} share the first call {what}, which leaves "
+                           "nothing above $0")
+                    break
+        return name, attempts, runs, parsed, why, spend
 
     pool = ThreadPoolExecutor(max_workers=max(1, len(dispatches)))
     try:
@@ -1229,15 +1322,17 @@ def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_s
     pool.shutdown(wait=True)
     wall = time.monotonic() - clock
 
-    lenses, raw, reasons, runs_all, open_sets = {}, {}, {}, [], {}
-    for dispatch, (name, attempts, runs, parsed) in zip(dispatches, results, strict=True):
+    lenses, raw, reasons, runs_all, open_sets, spent = {}, {}, {}, [], {}, []
+    for dispatch, (name, attempts, runs, parsed, why, spend) in zip(dispatches, results,
+                                                                    strict=True):
         lenses[name] = _lens_entry_of(dispatch, attempts, parsed, runs)
         raw[name] = attempts
         runs_all.extend(runs)
+        spent.extend(spend)
         if parsed:
             open_sets[name] = parsed["open_set"]
         else:
-            reasons[name] = attempts[-1]["failure"]
+            reasons[name] = why or attempts[-1]["failure"]
 
     changed = ""
     for run in runs_all:
@@ -1264,4 +1359,51 @@ def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_s
     return Round1(round=round_, raw=raw, wall_clock_s=wall,
                   sum_duration_s=sum(e["duration_s"] for e in lenses.values()),
                   cost_usd=None if any(c is None for c in costs) else sum(costs), usage=usage,
-                  unavailable=tuple(reasons), checkout_changed=changed, reasons=reasons)
+                  unavailable=tuple(reasons), checkout_changed=changed, reasons=reasons,
+                  calls=tuple(spent))
+
+
+def round1_spend(result, plan, estimate) -> dict:
+    """Round 1's spend beside the record (Rob, 2026-12-01, cm-8ap.29; the
+    record's own lens and round keys are §11's and unchanged): what
+    gate_job writes as ``round-2/spend.json``.
+
+    Per call: its lens, attempt, model, cap, cost (None when unreported),
+    stop (fix_step.MAX_BUDGET, MAX_TURNS or None), overshoot and the
+    headroom reserved for its lens. The overshoot is the cost less the cap
+    for a call stopped at its budget cap, and None for any other. An
+    overshoot over the lens's headroom makes the round's spend `degraded`,
+    with `why` naming each: the pre-check's headroom assumed no turn costs
+    more (budget.turn_headroom), so the round spent more than it reserved,
+    and this is how that assumption (A5) is checked on every run. So does a
+    budget-stopped call that reported no cost: its overshoot is unknown.
+    Then the round's totals and the one-pass estimate (the floor, kept as
+    A5 telemetry)."""
+    calls, why = [], []
+    for spent in result.calls:
+        headroom = plan.headroom[spent["lens"]]
+        overshoot = None
+        if spent["stop"] == fix_step.MAX_BUDGET:
+            if spent["cost"] is None:
+                why.append(f"{spent['lens']} attempt {spent['attempt']} stopped at its "
+                           f"{_share(spent['cap'])} cap and reported no cost, so its "
+                           "overshoot is unknown")
+            else:
+                overshoot = spent["cost"] - spent["cap"]
+                if overshoot > headroom:
+                    why.append(f"{spent['lens']} attempt {spent['attempt']} overshot its "
+                               f"{_share(spent['cap'])} cap by {_share(overshoot)}, over "
+                               f"its {_share(headroom)} headroom")
+        calls.append({**spent, "overshoot": overshoot, "headroom": headroom})
+    overshoots = [c["overshoot"] for c in calls if c["overshoot"] is not None]
+    return {
+        "calls": calls,
+        "totals": {"remaining_usd": plan.remaining_usd, "headroom_usd": plan.headroom_usd,
+                   "caps_usd": sum(plan.caps.values()), "cost_usd": result.cost_usd,
+                   "overshoot_usd": sum(overshoots)},
+        "estimate": {"total_usd": estimate.total_usd, "per_lens": dict(estimate.per_lens)},
+        "caps": dict(plan.caps),
+        "headroom": dict(plan.headroom),
+        "degraded": bool(why),
+        "why": "; ".join(why) or None,
+    }

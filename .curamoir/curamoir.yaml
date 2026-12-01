@@ -165,3 +165,7 @@ gate:
       - "uv is not installed, so the wheel cannot be built and installed"
   test_paths: [tests]
   test_excludes: []
+  # The gate's own per-run ceiling (Rob, 2026-12-01): round 1's pre-check, its
+  # per-lens hard caps and the job guard's estimate for a gate run.
+  # budget.per_run_ceiling_usd above is the sweep's.
+  per_run_ceiling_usd: 15
