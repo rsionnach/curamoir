@@ -245,9 +245,11 @@ def _prepare(repo, run, state, *, bead, base, head, brief):
     recovery = (f"to run the gate for {bead} again from the start, remove its record "
                 f"directory {_relative(repo, path.parent)}/")
     try:
-        # Both reads inside one handler: a directory without search permission
-        # makes Path.exists() itself raise (Python 3.12), before any listing.
-        exists = path.exists()
+        # Both reads inside one handler. Existence by stat, with only "no such
+        # file" meaning absent: Path.exists() swallows a PermissionError on
+        # Python 3.14 (and raises it on 3.12), so it cannot tell "absent" from
+        # "cannot be searched" on every version this package supports.
+        exists = _exists(path)
         leftovers = [] if exists else _leftovers(path.parent)
     except OSError as error:
         # A path that is a file, or a directory that cannot be searched or
@@ -267,6 +269,17 @@ def _prepare(repo, run, state, *, bead, base, head, brief):
                 f"{recovery}")
     return {"config": config, "prices": prices, "brief": brief_text, "path": path,
             "dispatches": dispatches}
+
+
+def _exists(path: Path) -> bool:
+    """Whether ``path`` exists: False only for FileNotFoundError, so any
+    other OSError (no search permission, a file where a directory should
+    be) reaches the caller on every Python version."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _leftovers(directory: Path) -> list:

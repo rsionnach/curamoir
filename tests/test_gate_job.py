@@ -556,6 +556,23 @@ def test_a_record_directory_that_cannot_be_read_is_refused_not_a_crash(
     assert sandbox.wrapped == [] and sandbox.self_tests == [] and calls(reviewers) == []
 
 
+def test_existence_is_absent_only_for_no_such_file(tmp_path):
+    """_exists raises for a directory it cannot search on every Python
+    version, where Path.exists() returns False on 3.14: only "no such file"
+    is absent (cm-8ap.29, correctness)."""
+    assert gate_job._exists(tmp_path / "absent" / "record.json") is False
+    (tmp_path / "present").write_text("", encoding="utf-8")
+    assert gate_job._exists(tmp_path / "present") is True
+    closed = tmp_path / "closed"
+    closed.mkdir()
+    closed.chmod(0o600)
+    try:
+        with pytest.raises(PermissionError):
+            gate_job._exists(closed / "record.json")
+    finally:
+        closed.chmod(0o700)
+
+
 def test_only_the_records_lock_is_not_a_leftover(tmp_path):
     (tmp_path / record.LOCK_NAME).write_text("", encoding="utf-8")
     assert gate_job._leftovers(tmp_path) == []
