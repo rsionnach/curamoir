@@ -528,23 +528,31 @@ def test_raw_output_left_from_an_earlier_run_without_its_record_is_refused(
     assert sandbox.wrapped == [] and sandbox.self_tests == [] and calls(reviewers) == []
 
 
-def test_a_record_directory_that_cannot_be_listed_is_refused_not_a_crash(
-        repo, capsys, reviewers, sandbox):
-    """A file where the bead's record directory should be: record.json under
-    it does not exist, and listing it raises NotADirectoryError, which is a
-    refusal with a sentence, never a traceback (cm-8ap.29, correctness)."""
+@pytest.mark.parametrize("shape", ["a file", 0o000, 0o600, 0o300])
+def test_a_record_directory_that_cannot_be_read_is_refused_not_a_crash(
+        repo, capsys, reviewers, sandbox, shape):
+    """A file where the bead's record directory should be, or a directory
+    the run cannot search (0o000, 0o600: Path.exists() on record.json raises
+    on Python 3.12) or list (0o300): each is a refusal with its recovery,
+    never a traceback (cm-8ap.29, correctness)."""
     directory = repo / ".curamoir" / "state" / "r5" / BEAD
     directory.parent.mkdir(parents=True, exist_ok=True)
-    directory.write_text("not a directory\n", encoding="utf-8")
-
-    code, line, _ = gate(repo, capsys)
+    if shape == "a file":
+        directory.write_text("not a directory\n", encoding="utf-8")
+    else:
+        directory.mkdir()
+        directory.chmod(shape)
+    try:
+        code, line, _ = gate(repo, capsys)
+    finally:
+        if shape != "a file":
+            directory.chmod(0o700)
 
     assert code == runner.EXIT_REFUSED and line["state"] == "REFUSED"
     assert line["reason"].startswith(f"the record directory .curamoir/state/r5/{BEAD}/ cannot "
                                      "be read (")
     assert line["reason"].endswith("): " + RECOVERY)
-    assert "Not a directory" in line["reason"]
-    assert directory.read_text(encoding="utf-8") == "not a directory\n"
+    assert ("Not a directory" if shape == "a file" else "Permission denied") in line["reason"]
     assert sandbox.wrapped == [] and sandbox.self_tests == [] and calls(reviewers) == []
 
 

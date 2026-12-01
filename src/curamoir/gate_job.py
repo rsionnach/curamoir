@@ -244,18 +244,22 @@ def _prepare(repo, run, state, *, bead, base, head, brief):
         _refuse(run, state, Reason.GUARD_ERROR, oversized)
     recovery = (f"to run the gate for {bead} again from the start, remove its record "
                 f"directory {_relative(repo, path.parent)}/")
-    if path.exists():
-        _refuse(run, state, Reason.GUARD_ERROR, f"a gate record for {bead} already exists at "
-                                                f"{_relative(repo, path)}; this slice does not "
-                                                f"replace one: {recovery}")
     try:
-        leftovers = _leftovers(path.parent)
+        # Both reads inside one handler: a directory without search permission
+        # makes Path.exists() itself raise (Python 3.12), before any listing.
+        exists = path.exists()
+        leftovers = [] if exists else _leftovers(path.parent)
     except OSError as error:
-        # A path that is a file, or a directory that cannot be listed: refused
-        # with a sentence like every other unusable input here, never a crash.
+        # A path that is a file, or a directory that cannot be searched or
+        # listed: refused with a sentence like every other unusable input
+        # here, never a crash.
         _refuse(run, state, Reason.GUARD_ERROR,
                 f"the record directory {_relative(repo, path.parent)}/ cannot be read "
                 f"({error}): {recovery}")
+    if exists:
+        _refuse(run, state, Reason.GUARD_ERROR, f"a gate record for {bead} already exists at "
+                                                f"{_relative(repo, path)}; this slice does not "
+                                                f"replace one: {recovery}")
     if leftovers:
         _refuse(run, state, Reason.GUARD_ERROR,
                 f"{_relative(repo, path.parent)}/ holds {', '.join(leftovers)} from an earlier "
