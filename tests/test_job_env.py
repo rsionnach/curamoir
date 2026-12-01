@@ -356,7 +356,7 @@ def test_the_fix_steps_child_is_started_with_the_jobs_variable(repo, tmp_path):
 
     def body(run):
         with prepare_sandbox(repo.repo, "HEAD", parent=tmp_path) as sandbox:
-            run_fix_step(sandbox, "p", model="m", claude=str(claude))
+            run_fix_step(sandbox, "p", model="m", claude=str(claude), max_budget_usd=1.0)
         run.succeeded("fixed")
 
     run_guarded(repo.repo, "sweep", listing(), body, now=october)
@@ -404,7 +404,7 @@ def test_the_real_hook_denies_rm_rf_inside_the_fix_steps_lockless_clone(repo, tm
 
     def body(run):
         with prepare_sandbox(repo.repo, "HEAD", parent=tmp_path) as sandbox:
-            run_fix_step(sandbox, "p", model="m", claude=str(script))
+            run_fix_step(sandbox, "p", model="m", claude=str(script), max_budget_usd=1.0)
         run.succeeded("fixed")
 
     run_guarded(repo.repo, "sweep", listing(), body, now=october)
@@ -458,7 +458,7 @@ def test_the_fix_steps_own_settings_load_the_denylist_that_denies_rm_rf(
         with prepare_sandbox(repo.repo, "HEAD", parent=tmp_path) as sandbox:
             argvs.append(run_fix_step(sandbox, "p", model="m", claude=str(script),
                                       tools=fix_tools(runner, "pytest -q"), runner=runner,
-                                      test_command="pytest -q").argv)
+                                      test_command="pytest -q", max_budget_usd=1.0).argv)
         run.succeeded("fixed")
 
     run_guarded(repo.repo, "sweep", listing(), body, now=october)
@@ -503,7 +503,8 @@ def hosted_fix_step(repo, tmp_path, script, **options):
     with prepare_sandbox(repo.repo, "HEAD", parent=tmp_path) as sandbox:
         run = run_fix_step(sandbox, "p", model="m", claude=str(script), runner=HOSTED,
                            test_command="pytest -q",
-                           before_call=lambda: called.append(True), **options)
+                           before_call=lambda: called.append(True), **options,
+                           max_budget_usd=1.0)
     return run, len(called)
 
 
@@ -515,7 +516,7 @@ def refused_hosted_fix_step(repo, tmp_path, script, marker, match):
           pytest.raises(ValueError, match=match) as refused):
         run_fix_step(sandbox, "p", model="m", claude=str(script), runner=HOSTED,
                      tools=fix_tools(HOSTED, "pytest -q"), test_command="pytest -q",
-                     before_call=lambda: called.append(True))
+                     before_call=lambda: called.append(True), max_budget_usd=1.0)
     assert not marker.exists(), "the agent was started with a denylist that does not deny"
     assert called == [], "before_call ran, so the call was noted as possibly spent"
     return str(refused.value)
@@ -693,7 +694,7 @@ def test_without_bash_the_fix_step_starts_as_before_whatever_the_hook_would_say(
 
     with prepare_sandbox(repo.repo, "HEAD", parent=tmp_path) as sandbox:
         run = run_fix_step(sandbox, "p", model="m", claude=str(script), runner=runner,
-                           tools=fix_tools(runner, None))
+                           tools=fix_tools(runner, None), max_budget_usd=1.0)
 
     assert run.exit_code == 0 and marker.exists()
     assert "Bash" not in run.argv[run.argv.index("--tools") + 1]
@@ -749,7 +750,8 @@ def hosted_fix_step_in(sandbox, script, prompt="p", model="m"):
     """The hosted fix step with Bash in `sandbox`, for a test that needs
     the clone's path."""
     return run_fix_step(sandbox, prompt, model=model, claude=str(script), runner=HOSTED,
-                        tools=fix_tools(HOSTED, "pytest -q"), test_command="pytest -q")
+                        tools=fix_tools(HOSTED, "pytest -q"), test_command="pytest -q",
+                        max_budget_usd=1.0)
 
 
 def test_the_hook_is_asked_in_the_clone_with_the_fix_steps_environment(

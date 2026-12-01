@@ -41,7 +41,8 @@ def stand_in(tmp_path, stdout=None, payload=None, exit_code=0, sleep=0):
 
 
 def review(sandboxed, claude, **options):
-    return run_review_step(sandboxed, "review this", "some-model", claude=claude, **options)
+    return run_review_step(sandboxed, "review this", "some-model", claude=claude, **options,
+                           max_budget_usd=1.0)
 
 
 def value_after(argv, flag):
@@ -153,7 +154,8 @@ def test_failure_is_error_payload(sandboxed, tmp_path):
 def test_failure_max_turns_is_an_error_not_a_missing_result(sandboxed, tmp_path):
     claude, _ = stand_in(tmp_path, payload=claude_payloads.error_max_turns())
 
-    assert review(sandboxed, claude).failure() == "is_error: error_max_turns"
+    # Named as the limit it is (cm-8ap.29): the gate does not retry it.
+    assert review(sandboxed, claude).failure() == "turn limit reached"
 
 
 @pytest.mark.parametrize("result", [None, 5], ids=["absent", "not-a-string"])
@@ -173,13 +175,13 @@ def test_a_non_sandbox_is_refused_and_nothing_runs(sandboxed, tmp_path):
     claude, log = stand_in(tmp_path, payload=claude_payloads.success("ok"))
 
     with pytest.raises(GitGuardError, match="sandbox"):
-        run_review_step(sandboxed.source, "p", "m", claude=claude)
+        run_review_step(sandboxed.source, "p", "m", claude=claude, max_budget_usd=1.0)
     assert not log.exists()
 
 
 def test_model_is_required():
     with pytest.raises(TypeError):
-        run_review_step(SimpleNamespace(), "p")
+        run_review_step(SimpleNamespace(), "p", max_budget_usd=1.0)
 
 
 def test_the_accessors_need_no_process():

@@ -255,9 +255,12 @@ def test_a_scan_that_changes_the_sandbox_is_refused_with_its_field_and_cost(tmp_
 
 def test_a_scan_that_times_out_is_unrecorded_spend_never_zero(tmp_path, no_real_gh):
     """The scan is FAILED (timed out, no payload); the lint has work, so the
-    sweep goes on to the fix step (which cannot start here), whose failure
-    line carries the scan's cost as UNRECORDED. The same line, read by the
-    budget, is counted as unrecorded, not priced at $0."""
+    sweep goes on to the fix step. The scan reported no cost, so it counts
+    as its whole cap (sweep_job.spent_on, cm-8ap.29), which leaves the fix
+    step no cap above $0: it is not started, and the run is refused
+    (Reason.BUDGET). The refusal line carries the scan's cost as
+    UNRECORDED. The same line, read by the budget, is counted as
+    unrecorded, not priced at $0."""
     repo = checkout(tmp_path, NO_BARE_PRINT, NO_VARIANT_MODULE, config=TIER1_ON)
     claude, _ = fake_claude(tmp_path, "scan", None)
     pid_file = tmp_path / "scan.pid"
@@ -274,7 +277,8 @@ def test_a_scan_that_times_out_is_unrecorded_spend_never_zero(tmp_path, no_real_
             with contextlib.suppress(ProcessLookupError, ValueError):
                 os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
-    assert past_step_2c(line)
+    assert line["outcome"] == REFUSED and line["reason"] == Reason.BUDGET.value
+    assert line["message"].startswith("the fix step was not started: ")
     assert line["tier1"]["status"] == FAILED
     assert line["tier1"]["reason"] == "the tier-1 scan timed out"
     assert line["input_tokens"] == line["output_tokens"] == UNRECORDED
@@ -791,7 +795,9 @@ def attempts_accumulate(log, run_one):
 
 def test_a_huge_token_count_is_unrecorded_never_a_crash(tmp_path, no_real_gh):
     """A count too large for a float (10**400) cannot be priced: it is
-    UNRECORDED, the line keeps its tier1 field, and the attempt counts."""
+    UNRECORDED, the line keeps its tier1 field, and the attempt counts. Its
+    cost is not usable either, so it counts as its whole cap and the fix
+    step is not started (sweep_job.spent_on, cm-8ap.29)."""
     repo = checkout(tmp_path, NO_BARE_PRINT, NO_VARIANT_MODULE, config=TIER1_ON)
     usage = {**claude_payloads.USAGE, "input_tokens": 10**400}
     claude, log = fake_claude(tmp_path, "scan", None, payload=claude_payloads.success(
@@ -799,7 +805,8 @@ def test_a_huge_token_count_is_unrecorded_never_a_crash(tmp_path, no_real_gh):
 
     [first, _second] = attempts_accumulate(log, lambda: sweep(repo, claude=claude))
 
-    assert past_step_2c(first)
+    assert first["outcome"] == REFUSED and first["reason"] == Reason.BUDGET.value
+    assert first["message"].startswith("the fix step was not started")
     assert first["input_tokens"] == first["output_tokens"] == UNRECORDED
     assert first["model"] == MODEL and "cost_usd" not in first
     assert first["tier1"]["status"] == SCANNED and first["tier1"]["cost_usd"] is None
@@ -1109,3 +1116,115 @@ def test_a_missing_or_malformed_split_is_left_out_so_writes_price_as_1_hour(spli
     assert got["cache_creation_input_tokens"] == 50
     assert "cache_creation_5m_input_tokens" not in got
     assert "cache_creation_1h_input_tokens" not in got
+
+
+# --- the calls' caps (module docstring, "The call's cap"; cm-8ap.29) ------------------
+
+#: budget.turn_headroom for MODEL at the shipped prices (Rob, 2026-12-01).
+SONNET_HEADROOM = 0.92
+
+
+def low_ceiling(config, ceiling):
+    return config + f"budget:\n  per_run_ceiling_usd: {ceiling}\n"
+
+
+def caps_given(monkeypatch):
+    """Each fix-step call's `max_budget_usd`, in order (the call itself is
+    fix_step_cannot_start's)."""
+    seen = []
+    inner = sweep_job.run_fix_step
+
+    def recording(sandbox, prompt, **options):
+        seen.append(options["max_budget_usd"])
+        return inner(sandbox, prompt, **options)
+
+    monkeypatch.setattr(sweep_job, "run_fix_step", recording)
+    return seen
+
+
+def test_each_call_is_capped_below_what_remains_by_a_turns_headroom(tmp_path, no_real_gh,
+                                                                   monkeypatch):
+    """The default $5 per-run ceiling: the scan's cap is $5 less the
+    headroom; the fix step's is what the scan's reported $0.02 leaves, less
+    the headroom again."""
+    repo = checkout(tmp_path, NO_BARE_PRINT, NO_VARIANT_MODULE, config=TIER1_ON)
+    claude, log = fake_claude(tmp_path, "scan", findings_reply())
+    fix_caps = caps_given(monkeypatch)
+
+    line = sweep(repo, claude=claude)
+
+    assert past_step_2c(line) and line["cost_usd"] == 0.02
+    argv = json.loads(log.read_text())["argv"]
+    assert argv[argv.index("--max-budget-usd") + 1] == "4.0800" == f"{5 - SONNET_HEADROOM:.4f}"
+    assert fix_caps == [pytest.approx(5 - 0.02 - SONNET_HEADROOM)] == [pytest.approx(4.06)]
+
+
+def test_a_scan_with_no_cap_left_is_not_started(tmp_path, no_real_gh, monkeypatch):
+    """A ceiling below one turn's headroom: no call at all, a BUDGET
+    refusal that says why, and no spend on the line."""
+    repo = checkout(tmp_path, NO_BARE_PRINT, NO_VARIANT_MODULE,
+                    config=low_ceiling(TIER1_ON, 0.92))
+    claude, log = fake_claude(tmp_path, "scan", findings_reply())
+    fix_caps = caps_given(monkeypatch)
+
+    line = sweep(repo, claude=claude)
+
+    assert line["outcome"] == REFUSED and line["reason"] == Reason.BUDGET.value
+    assert line["message"].startswith("the tier-1 scan was not started: the $0.92 per-run "
+                                      "ceiling")
+    assert "$0.92 one turn of claude-sonnet-5" in line["message"]
+    assert not log.exists() and fix_caps == []
+    assert no_cost_fields(line) and "tier1" not in line
+
+
+def test_a_fix_step_with_no_cap_left_is_not_started(tmp_path, no_real_gh, monkeypatch):
+    repo = checkout(tmp_path, NO_BARE_PRINT, config=low_ceiling(TIER1_OFF, 0.5))
+    fix_caps = caps_given(monkeypatch)
+
+    line = sweep(repo)
+
+    assert line["outcome"] == REFUSED and line["reason"] == Reason.BUDGET.value
+    assert line["message"].startswith("the fix step was not started: the $0.50 per-run "
+                                      "ceiling (budget.per_run_ceiling_usd) leaves $0.50")
+    assert fix_caps == [] and no_cost_fields(line)
+    assert line["tier1"]["status"] == OFF
+
+
+@pytest.mark.parametrize("cost, fix_cap", [(3.5, 0.58), (4.08, None), (4.1, None)],
+                         ids=["leaves-some", "leaves-none", "overshot-its-cap"])
+def test_a_scans_reported_cost_is_what_the_fix_steps_cap_is_taken_from(
+        tmp_path, no_real_gh, monkeypatch, cost, fix_cap):
+    """A scan that reported $3.50 of a $5 ceiling leaves $1.50, which less a
+    turn's headroom is $0.58 for the fix step. One that reported its whole
+    $4.08 cap, or $4.10 (a turn can overshoot a cap), leaves no cap above
+    $0: the fix step is not started, and the line keeps the scan's cost."""
+    repo = checkout(tmp_path, NO_BARE_PRINT, NO_VARIANT_MODULE, config=TIER1_ON)
+    claude, _ = fake_claude(tmp_path, "scan", None,
+                            payload=claude_payloads.success(findings_reply(), cost=cost))
+    fix_caps = caps_given(monkeypatch)
+
+    line = sweep(repo, claude=claude)
+
+    assert line["cost_usd"] == cost and line["tier1"]["status"] == SCANNED
+    if fix_cap is None:
+        assert line["outcome"] == REFUSED and line["reason"] == Reason.BUDGET.value
+        assert line["message"].startswith("the fix step was not started")
+        assert fix_caps == []
+    else:
+        assert past_step_2c(line)
+        assert fix_caps == [pytest.approx(fix_cap)]
+
+
+def test_a_model_the_prices_do_not_cover_is_not_started(tmp_path, no_real_gh, monkeypatch):
+    """No headroom can be priced, so no cap: refused, never run uncapped."""
+    repo = checkout(tmp_path, NO_BARE_PRINT,
+                    config=TIER1_OFF + "models:\n  cheap: an-unpriced-model\n")
+    fix_caps = caps_given(monkeypatch)
+
+    line = sweep(repo)
+
+    assert line["outcome"] == REFUSED and line["reason"] == Reason.BUDGET.value
+    assert line["message"] == ("the fix step was not started: its model 'an-unpriced-model' "
+                               "is not in budget.prices, so the turn it may overshoot its cap "
+                               "by cannot be priced and the call cannot be capped")
+    assert fix_caps == []

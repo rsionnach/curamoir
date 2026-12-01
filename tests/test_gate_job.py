@@ -115,8 +115,9 @@ def configure(root, *, steps=None, suite=PYTEST, per_run=None, accepted=(), tier
         assert line in text
         text = text.replace(line, f"  {tier}: {model}\n")
     if per_run is not None:
-        assert "per_run_ceiling_usd: 2\n" in text
-        text = text.replace("per_run_ceiling_usd: 2\n", f"per_run_ceiling_usd: {per_run}\n")
+        # The scaffold's ceiling, $5 since cm-8ap.29 (Rob, 2026-12-01).
+        assert "per_run_ceiling_usd: 5\n" in text
+        text = text.replace("per_run_ceiling_usd: 5\n", f"per_run_ceiling_usd: {per_run}\n")
     path.write_text(text, encoding="utf-8")
 
 
@@ -194,6 +195,7 @@ def reviewers(tmp_path, monkeypatch):
             "        'brief_named': '`.curamoir-review/brief.md`' in prompt,\n"
             "        'diff': os.path.isfile('.curamoir-review/change.diff'),\n"
             "        'model': sys.argv[sys.argv.index('--model') + 1],\n"
+            "        'cap': sys.argv[sys.argv.index('--max-budget-usd') + 1],\n"
             "        'started': started, 'ended': ended}) + '\\n')\n"
             "print(json.dumps(payload))\n", encoding="utf-8")
         script.chmod(0o755)
@@ -424,6 +426,19 @@ def test_a_clean_run_records_both_rounds_and_the_raw_output_and_exits_0(
     # The real checkout is as it was: the record is ignored state.
     assert status(repo) == before
     assert_no_run_directory(repo)
+
+
+@needs_ast_grep
+def test_every_reviewer_call_is_capped_at_an_equal_share_of_what_remains(
+        repo, capsys, reviewers, sandbox):
+    """cm-8ap.29's interim gate cap (gate_job._interim_call_cap): with the
+    scaffold's $5 per-run ceiling and an empty month, each of the four
+    reviewers is started with `--max-budget-usd` $1.25. The gate's own caps
+    (the headroom, the retry's remainder) replace it."""
+    code, line, err = gate(repo, capsys)
+
+    assert code == runner.EXIT_SUCCESS and line["state"] == "REVIEWED", err
+    assert sorted(call["cap"] for call in calls(reviewers)) == ["1.2500"] * 4
 
 
 @needs_ast_grep
@@ -864,7 +879,7 @@ def test_under_warn_the_months_remainder_does_not_bound_round_1(
         repo, capsys, reviewers, sandbox):
     """With on_ceiling: warn the job guard lets the run through near the
     monthly ceiling, and so does the pre-check: only the per-run ceiling
-    ($2) bounds round 1, not what is left of the month ($0.10 of $15), and
+    ($5) bounds round 1, not what is left of the month ($0.10 of $15), and
     a notice says the monthly ceiling is passed."""
     set_on_ceiling(repo, "warn")
     spend(repo, 1_490_000)
@@ -873,7 +888,7 @@ def test_under_warn_the_months_remainder_does_not_bound_round_1(
 
     assert code == runner.EXIT_SUCCESS and line["state"] == "REVIEWED", err
     assert ("the $15.00 monthly ceiling is passed, or would be by this run (month-to-date "
-            "$14.90); budget.on_ceiling is warn, so only the $2.00 per-run ceiling bounds "
+            "$14.90); budget.on_ceiling is warn, so only the $5.00 per-run ceiling bounds "
             "round 1") in err
     assert len(calls(reviewers)) == 4
 
@@ -883,7 +898,7 @@ def test_under_warn_a_month_over_its_ceiling_leaves_the_per_run_ceiling(repo):
 
     (found, notices) = remaining(repo, "warn")
 
-    assert found == (2, None)
+    assert found == (5, None)
     assert len(notices) == 1 and "monthly ceiling is passed" in notices[0]
 
 
@@ -913,7 +928,7 @@ def test_under_pause_a_month_at_or_over_its_ceiling_is_refused_saying_so(repo, t
 
 
 def test_a_month_under_its_ceiling_by_more_than_a_run_leaves_the_per_run_ceiling(repo):
-    assert remaining(repo, "pause") == ((2, None), [])
+    assert remaining(repo, "pause") == ((5, None), [])
 
 
 @pytest.mark.parametrize("on_ceiling", ["pause", "warn"])
@@ -927,7 +942,7 @@ def test_a_month_that_cannot_be_totalled_leaves_the_per_run_ceiling(repo, on_cei
                              at=now, model="mystery-model", input_tokens=10,
                              output_tokens=10)
 
-    assert remaining(repo, on_ceiling) == ((2, None), [])
+    assert remaining(repo, on_ceiling) == ((5, None), [])
 
 
 def test_one_raw_file_that_cannot_be_encoded_does_not_stop_the_others(tmp_path):

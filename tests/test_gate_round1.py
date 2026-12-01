@@ -43,7 +43,8 @@ from tests import claude_payloads
 HEAD = "a" * 40
 BASE = "b" * 40
 LENSES = lenses.load_all()
-OPTIONS = {"head": HEAD, "n": 1, "runner": None, "timeout": 5, "max_turns": 3}
+OPTIONS = {"head": HEAD, "n": 1, "runner": None, "timeout": 5, "max_turns": 3,
+           "max_budget_usd": 1.0}
 
 
 def finding(lens, severity="IMPORTANT", claim="the loop skips the last item", path="src/a.py",
@@ -570,7 +571,7 @@ def test_the_real_review_step_runs_four_stand_in_reviewers_in_one_sandbox(sandbo
 
     result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
                         head=sandboxed.base, n=1, runner=rounds.fix_step.LOCAL_RUNNER,
-                        timeout=60, max_turns=3, claude=claude)
+                        timeout=60, max_turns=3, claude=claude, max_budget_usd=1.0)
 
     assert result.unavailable == () and result.checkout_changed == ""
     assert [e["status"] for e in result.round["lenses"].values()] == ["ok"] * 4
@@ -583,7 +584,7 @@ def test_a_reviewer_that_changes_the_checkout_is_recorded_and_the_findings_stand
 
     result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
                         head=sandboxed.base, n=1, runner=rounds.fix_step.LOCAL_RUNNER,
-                        timeout=60, max_turns=3, claude=claude)
+                        timeout=60, max_turns=3, claude=claude, max_budget_usd=1.0)
 
     assert ".gitattributes" in result.checkout_changed
     assert len(result.round["merge"]["fix_list"]) == 1 and result.unavailable == ()
@@ -598,7 +599,7 @@ def test_a_reviewer_that_edits_or_adds_an_ordinary_file_is_recorded(sandboxed, t
 
     result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
                         head=sandboxed.base, n=1, runner=rounds.fix_step.LOCAL_RUNNER,
-                        timeout=60, max_turns=3, claude=claude)
+                        timeout=60, max_turns=3, claude=claude, max_budget_usd=1.0)
 
     assert relative in result.checkout_changed and "new.py" in result.checkout_changed
     assert REVIEW_DIFF_PATH not in result.checkout_changed
@@ -613,7 +614,7 @@ def test_the_review_diff_and_brief_files_alone_are_not_a_checkout_change(sandbox
 
     result = run_round1(sandboxed, real_dispatches(), run_review=rounds.fix_step.run_review_step,
                         head=sandboxed.base, n=1, runner=rounds.fix_step.LOCAL_RUNNER,
-                        timeout=60, max_turns=3, claude=claude)
+                        timeout=60, max_turns=3, claude=claude, max_budget_usd=1.0)
 
     assert result.checkout_changed == ""
 
@@ -657,7 +658,7 @@ STOP_DRIVER = textwrap.dedent('''\
             try:
                 rounds.run_round1(sandbox, dispatches, head=sandbox.base, n=1,
                                   runner=fix_step.LOCAL_RUNNER, timeout=300, max_turns=3,
-                                  claude=claude, kept=kept)
+                                  max_budget_usd=1.0, claude=claude, kept=kept)
             except Terminated:
                 with open(out, "w", encoding="utf-8") as handle:
                     json.dump(kept, handle)

@@ -491,7 +491,7 @@ def test_seam_b_says_the_clones_instructions_still_reach_the_agent(tmp_path):
     assert "configuration never loads" not in text
     assert ("Instructions in this repository's CLAUDE.md or AGENTS.md about committing, "
             "pushing, filing issues or syncing do not apply") in fix_step._HOSTED_COMMANDS_SENTENCE
-    argv = fix_step.fix_step_argv("p", "m", tmp_path)
+    argv = fix_step.fix_step_argv("p", "m", tmp_path, max_budget_usd=1.0)
     assert "--restricted" in argv and "--strict-mcp-config" in argv
     assert "--mcp-config" not in argv and "--bare" not in argv
 
@@ -547,7 +547,8 @@ def test_the_page_and_fix_steps_docstring_agree_on_the_contract():
     assert_whole(
         contract,
         "In: the clone (a git_guard.Sandbox, never a checkout); the prompt, which carries the "
-        "work list (fix_prompt); the model; the tools; the timeout; max_turns; before_call; "
+        "work list (fix_prompt); the model; the tools; the timeout; max_turns; "
+        "max_budget_usd, the call's hard spend cap, required (cm-8ap.29); before_call; "
         "the runner kind (config.Runner); and `test_command`, the base's, which the hosted "
         "Bash rules name.",
         "Must: snapshot `git_state` (git_guard.snapshot_git_state) before the agent starts; "
@@ -576,7 +577,8 @@ def test_seam_b_s_contract_bullets_are_pinned_whole():
         seam,
         "**In.** The clone (a `git_guard.Sandbox`, never a checkout); the prompt, which "
         "carries the work list; the model; the tools; the timeout; `max_turns`; "
-        "`before_call`; the runner kind; and `test_command`, the base's.",
+        "`max_budget_usd`, the call's hard spend cap, required; `before_call`; the runner "
+        "kind; and `test_command`, the base's.",
         "**Must.** Snapshot `git_state` (`git_guard.snapshot_git_state`) before the agent "
         "starts; call `before_call` right before the process that may spend starts (the "
         "ledger notes the call as unrecorded there, so a run killed mid-call never reads as "
@@ -598,7 +600,7 @@ def test_seam_b_s_not_started_and_model_claims_are_fix_steps_behaviour(tmp_path)
     """`argv` carries `--model <model>`; a process that cannot start leaves
     `stderr` starting with NOT_STARTED, `started` false, and the snapshot
     returned. Run with a `claude` that does not exist: no model call."""
-    argv = fix_step.fix_step_argv("p", "the-model", tmp_path)
+    argv = fix_step.fix_step_argv("p", "the-model", tmp_path, max_budget_usd=1.0)
     assert argv[argv.index("--model") + 1] == "the-model"
 
     repo = tmp_path / "repo"
@@ -611,7 +613,8 @@ def test_seam_b_s_not_started_and_model_claims_are_fix_steps_behaviour(tmp_path)
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         run = fix_step.run_fix_step(sandbox, "p", model="the-model",
                                     claude=str(tmp_path / "no-such-claude"),
-                                    before_call=lambda: calls.append("before_call"))
+                                    before_call=lambda: calls.append("before_call"),
+                                    max_budget_usd=1.0)
 
     assert run.stderr.startswith(fix_step.NOT_STARTED)
     assert run.stdout == "" and not run.started
@@ -650,7 +653,7 @@ def _run(stdout, exit_code=0):
 def test_seam_b_s_payload_table_and_pricing_caveats():
     """The payload table row by row, and the rules it states run through
     the code that reads the payload: sweep_job._unfinished (is_error,
-    subtype), tier1's scan (is_error only, never subtype),
+    subtype), tier1's scan (is_error, and subtype only through stop_reason),
     sweep_job.line_cost_fields (no usable usage is unrecorded, never 0),
     and budget's unpriced-model refusal to enforce the ceiling."""
     seam = section("Seam B: the agent runner")
@@ -662,9 +665,11 @@ def test_seam_b_s_payload_table_and_pricing_caveats():
         ("`usage.cache_creation.ephemeral_5m_input_tokens`, `ephemeral_1h_input_tokens`",
          "optional", "the ledger; unsplit writes are priced at the 1-hour rate"),
         ("`total_cost_usd`", "expected", "the ledger, for the record (not the ceiling)"),
-        ("`is_error`", "on an error, a real boolean `true`",
-         "the sweep and the scan (the scan ignores `subtype`)"),
-        ("`subtype`", "on an error, starting `error` (`error_max_turns`)", "the sweep"),
+        ("`is_error`", "on an error, a real boolean `true`", "the sweep and the scan"),
+        ("`subtype`", "on an error, starting `error` (`error_max_turns`)",
+         "the sweep; the scan and the gate only to name a stop at the call's own limit"),
+        ("`terminal_reason`", "optional (`max_turns`, `max_budget...`)",
+         "the scan and the gate, to name a stop at the call's own limit"),
         ("`result`", "yes, for the scan", "the scan (its findings), the fix step (its replies)"),
     ]
     assert_whole(
@@ -680,10 +685,13 @@ def test_seam_b_s_payload_table_and_pricing_caveats():
     assert sweep_job._unfinished(_run('{"is_error": true}'))
     assert sweep_job._unfinished(_run('{"is_error": false, "subtype": "error_max_turns"}'))
     assert sweep_job._unfinished(_run('{"is_error": false, "subtype": "success"}')) == ""
-    # The scan reads is_error as a real boolean and never subtype.
+    # The scan reads is_error as a real boolean, and subtype only through
+    # FixStepRun.stop_reason, to name the limit that stopped it (cm-8ap.29).
     scan_source = inspect.getsource(tier1)
     assert 'payload.get("is_error") is True' in scan_source
-    assert "subtype" not in scan_source
+    assert "subtype" not in scan_source and "run.stop_reason()" in scan_source
+    assert _run('{"is_error": true, "terminal_reason": "max_turns"}').stop_reason() == (
+        fix_step.MAX_TURNS)
     # No usable usage: unrecorded, never zero.
     for stdout in ("", "{}", '{"usage": {"input_tokens": "3", "output_tokens": 4}}'):
         fields = sweep_job.line_cost_fields("m", fix_run=_run(stdout))

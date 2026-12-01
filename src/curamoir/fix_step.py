@@ -20,7 +20,8 @@ model-specific call in the sweep, and what another agent CLI's fix step
 
 - In: the clone (a git_guard.Sandbox, never a checkout); the prompt,
   which carries the work list (fix_prompt); the model; the tools; the
-  timeout; max_turns; before_call; the runner kind (config.Runner); and
+  timeout; max_turns; max_budget_usd, the call's hard spend cap, required
+  (cm-8ap.29); before_call; the runner kind (config.Runner); and
   `test_command`, the base's, which the hosted Bash rules name.
 - Must: snapshot `git_state` (git_guard.snapshot_git_state) before the
   agent starts; call `before_call` right before the process that may
@@ -201,6 +202,16 @@ the result as if the prompt had said nothing.
 - `--no-session-persistence`, `--max-turns`, `--output-format json` (whose
   payload "includes `total_cost_usd`", for E11-R1's ledger line), and
   `--model` with `models.cheap`, as documented on the CLI reference.
+- `--max-budget-usd <amount>` on every call, from the caller's required
+  `max_budget_usd` (Rob, 2026-12-01, cm-8ap.29: the one real gate run spent
+  USD 17.83 against a USD 5 ceiling, and nothing bounded a running call).
+  Print mode only, and checked after each turn, so one turn can overshoot
+  it: each caller sets the cap below what remains of its ceiling by
+  budget.turn_headroom, which assumes the reply is bounded by
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, so run_fix_step sets that variable to
+  budget.OUTPUT_CAP_TOKENS in every call's environment (both shown to work
+  under `claude -p`, CLI 2.1.333, 2026-12-01). A call stopped by either
+  limit is told apart by stop_reason.
 - NOT `--bare`, though the docs recommend it for scripts: "In bare mode,
   Claude Code never reads OAuth credentials or the system keychain", and the
   local scheduled mode runs on the developer's subscription (spec §6.2).
@@ -332,7 +343,11 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
+# Before budget, which cannot be imported first: it imports guards.context,
+# and the guards package imports budget.Budget back.
+import curamoir.guards  # noqa: F401
 from curamoir import plugin_files
+from curamoir.budget import OUTPUT_CAP_TOKENS
 from curamoir.config import LOCAL_RUNNER
 from curamoir.fix_scope import SIGNATURE_PERMISSION, WINDOW
 from curamoir.git_guard import (
@@ -1121,7 +1136,7 @@ def _require_deny(hook, payload, cwd, environment):
 
 
 def fix_step_argv(prompt, model, repo, max_turns=DEFAULT_MAX_TURNS, claude="claude",
-                  tools=FIX_TOOLS, *, runner=LOCAL_RUNNER, test_command=None):
+                  tools=FIX_TOOLS, *, max_budget_usd, runner=LOCAL_RUNNER, test_command=None):
     """The `claude -p` command line for the fix step in `repo`.
 
     The refusal comes first (cm-xq9): ValueError for a toolset with any tool
@@ -1150,7 +1165,15 @@ def fix_step_argv(prompt, model, repo, max_turns=DEFAULT_MAX_TURNS, claude="clau
     tools are permitted (module docstring, "On the hosted runner"). Every
     flag, `--restricted` and the denylist `--settings` included, is the same
     for every call on both kinds, so a toolset without Bash gets the local
-    runner's argv, unchanged since 3f50a3f, whatever the runner."""
+    runner's argv, unchanged since 3f50a3f, whatever the runner.
+
+    `max_budget_usd` is the call's hard spend cap in USD, given as
+    `--max-budget-usd` (module docstring; Rob, 2026-12-01, cm-8ap.29). It
+    is required, with no default, so no job's call can be started uncapped:
+    the sweep's fix step, the tier-1 scan and the gate's reviewers each
+    compute theirs. ValueError, checked right after the toolset, unless it
+    is a finite number above 0 (a bool is refused: True would read as a $1
+    cap). It is written by budget_flag_value."""
     hosted = runner.hosted
     permitted = (SHELL_FREE_TOOLS | HOSTED_SHELL_TOOLS) if hosted else SHELL_FREE_TOOLS
     unsafe = sorted(set(tools) - permitted)
@@ -1168,6 +1191,7 @@ def fix_step_argv(prompt, model, repo, max_turns=DEFAULT_MAX_TURNS, claude="clau
             f"a job's agent may not be given {', '.join(unsafe)}: only "
             f"{', '.join(sorted(SHELL_FREE_TOOLS))} run without an OS sandbox, and "
             f"no OS sandbox for the agent is verified yet (cm-xq9, cm-4w5){hint}")
+    max_budget = budget_flag_value(max_budget_usd)
     allowed = tuple(tool for tool in _RULE_TOOLS if tool in tools)
     rules = repo_rules(repo, allowed)
     if "Bash" in tools:
@@ -1194,8 +1218,38 @@ def fix_step_argv(prompt, model, repo, max_turns=DEFAULT_MAX_TURNS, claude="clau
         "--disable-slash-commands",
         "--no-session-persistence",
         "--max-turns", str(max_turns),
+        "--max-budget-usd", max_budget,
         "--output-format", "json",
     ]
+
+
+#: The smallest cap budget_flag_value writes: its fourth decimal place.
+MIN_BUDGET_STEP_USD = 0.0001
+
+
+def budget_flag_value(max_budget_usd):
+    """`max_budget_usd` as `--max-budget-usd`'s value: fixed-point with four
+    decimal places, never scientific notation (`1e-05` is not an amount a
+    reader can check, and the CLI is not documented to take it). A cap
+    above 0 but below MIN_BUDGET_STEP_USD is written as that step, so a
+    positive cap never reads as $0; it raises the cap by under $0.0001,
+    far inside the turn headroom every caller reserves. ValueError unless
+    `max_budget_usd` is an int or float, not a bool, finite and above 0
+    (fix_step_argv)."""
+    if (isinstance(max_budget_usd, bool) or not isinstance(max_budget_usd, (int, float))
+            or not _finite(max_budget_usd) or max_budget_usd <= 0):
+        raise ValueError(f"a call's max_budget_usd must be a finite number above 0, not "
+                         f"{max_budget_usd!r}: every call is capped (cm-8ap.29)")
+    return f"{max(max_budget_usd, MIN_BUDGET_STEP_USD):.4f}"
+
+
+def _finite(number):
+    """math.isfinite, with an int too large for a float (10**400) taken as
+    not finite rather than raising OverflowError."""
+    try:
+        return math.isfinite(float(number))
+    except OverflowError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -1230,6 +1284,36 @@ class FixStepRun:
             return None
         return document if isinstance(document, dict) else None
 
+    def stop_reason(self):
+        """Which of the call's own limits ended it, from its payload:
+        MAX_BUDGET (`--max-budget-usd`), MAX_TURNS (`--max-turns`), or None
+        (neither, or no payload). The caller records it and, for the gate,
+        does not retry such a call (Rob, 2026-12-01, cm-8ap.29).
+
+        The budget stop is any `subtype` starting `error_max_budget` (the
+        CLI's is expected to be `error_max_budget_usd`; no run has shown it
+        yet), or a `terminal_reason` starting `max_budget`. The turn stop
+        is `subtype` `error_max_turns` or `terminal_reason` `max_turns`, as
+        the one real gate run's payload gave both (2026-12-01). The budget
+        is checked first: a cap reached is the stop worth naming."""
+        payload = self.payload()
+        if payload is None:
+            return None
+        subtype, terminal = payload.get("subtype"), payload.get("terminal_reason")
+        subtype = subtype if isinstance(subtype, str) else ""
+        terminal = terminal if isinstance(terminal, str) else ""
+        if subtype.startswith("error_max_budget") or terminal.startswith("max_budget"):
+            return MAX_BUDGET
+        if subtype == "error_max_turns" or terminal == "max_turns":
+            return MAX_TURNS
+        return None
+
+
+#: FixStepRun.stop_reason's values, and how ReviewStepRun.failure names them.
+MAX_BUDGET = "max_budget"
+MAX_TURNS = "max_turns"
+_STOP_FAILURES = {MAX_BUDGET: "budget cap reached", MAX_TURNS: "turn limit reached"}
+
 
 def usable_number(value):
     """True for a token count or a dollar figure from a `claude` payload
@@ -1257,7 +1341,8 @@ def usable_number(value):
 
 def run_fix_step(sandbox, prompt, model=None, timeout=DEFAULT_TIMEOUT,
                  max_turns=DEFAULT_MAX_TURNS, claude="claude", tools=FIX_TOOLS,
-                 before_call=None, *, runner=LOCAL_RUNNER, test_command=None, on_start=None):
+                 before_call=None, *, max_budget_usd, runner=LOCAL_RUNNER, test_command=None,
+                 on_start=None):
     """Run the fix step in `sandbox` (a git_guard.Sandbox) and return a
     FixStepRun: seam B's contract (module docstring, "The run_fix_step
     contract"). `model` defaults to `models.cheap` in the sandbox's config,
@@ -1299,13 +1384,23 @@ def run_fix_step(sandbox, prompt, model=None, timeout=DEFAULT_TIMEOUT,
     `on_start` is git_guard.run_in_group's: called with the `claude`
     process once it has started, so a caller in another thread can kill
     its process group (gate/rounds.run_round1 on termination). A call so
-    killed returns as any other non-zero exit."""
+    killed returns as any other non-zero exit.
+
+    `max_budget_usd` is required: the call's hard cap, fix_step_argv's
+    (ValueError, and no agent started, unless above 0). The process's
+    environment carries CLAUDE_CODE_MAX_OUTPUT_TOKENS set to
+    budget.OUTPUT_CAP_TOKENS, after the scrub, whatever it held before:
+    the turn headroom the caller reserved below its ceiling
+    (budget.turn_headroom) prices a reply of at most that many tokens, so
+    without it one turn could overshoot the cap by more than was reserved
+    (Rob, 2026-12-01, cm-8ap.29)."""
     require_sandbox(sandbox)
     path = str(sandbox.path)
     if model is None:
         model = config_value(path, "models", "cheap")
     argv = fix_step_argv(prompt, model, path, max_turns=max_turns, claude=claude, tools=tools,
-                         runner=runner, test_command=test_command)
+                         max_budget_usd=max_budget_usd, runner=runner,
+                         test_command=test_command)
     git_state = snapshot_git_state(sandbox)
     environment = scrubbed_environment()
     environment["PWD"] = path
@@ -1314,6 +1409,8 @@ def run_fix_step(sandbox, prompt, model=None, timeout=DEFAULT_TIMEOUT,
     # it (cm-6f0: it takes its root from its own location), but nothing in
     # the fix agent's environment should name another plugin's code.
     environment["CLAUDE_PLUGIN_ROOT"] = str(PLUGIN_ROOT)
+    # What budget.turn_headroom assumes of every turn (the docstring above).
+    environment[OUTPUT_TOKENS_VARIABLE] = str(OUTPUT_CAP_TOKENS)
     if not _keeps_run_tokens(runner, tools):
         for name in HOSTED_RUN_TOKEN_VARIABLES:
             environment.pop(name, None)
@@ -1342,6 +1439,10 @@ def run_fix_step(sandbox, prompt, model=None, timeout=DEFAULT_TIMEOUT,
     return FixStepRun(tuple(argv), result.returncode, _text(result.stdout),
                       _text(result.stderr), git_state=git_state)
 
+
+#: The variable Claude Code bounds each reply's output tokens by (honoured
+#: under `claude -p`, 2026-12-01): run_fix_step sets it on every call.
+OUTPUT_TOKENS_VARIABLE = "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
 
 #: The review step's toolset (R5-R51): read-only, as tier1.SCAN_TOOLS. No
 #: Bash and no Edit, so no OS sandbox is needed for the agent (the cm-xq9
@@ -1396,15 +1497,26 @@ class ReviewStepRun:
         millis = payload.get("duration_ms") if payload else None
         return millis / 1000 if usable_number(millis) else None
 
+    def stop_reason(self):
+        """FixStepRun.stop_reason of the call."""
+        return self.run.stop_reason()
+
     def failure(self):
         """None when the review gave a usable report: it started, exited 0,
         printed a JSON payload that is not an error, with a string `result`.
-        Otherwise a short reason."""
+        Otherwise a short reason. A call whose payload says its own cap or
+        turn limit stopped it (FixStepRun.stop_reason) is named so, "budget
+        cap reached" or "turn limit reached", whatever its exit code and
+        `is_error`: the caller does not retry such a call (Rob, 2026-12-01),
+        so its reason must say which limit it was."""
         run = self.run
         if not run.started:
             return "not started"
         if run.timed_out:
             return f"timed out after {self.wall_clock_s:.0f}s"
+        stopped = run.stop_reason()
+        if stopped is not None:
+            return _STOP_FAILURES[stopped]
         if run.exit_code != 0:
             return f"exit {run.exit_code}"
         payload = run.payload()
@@ -1417,7 +1529,7 @@ class ReviewStepRun:
         return None
 
 
-def run_review_step(sandbox, prompt, model, *, timeout=REVIEW_TIMEOUT,
+def run_review_step(sandbox, prompt, model, *, max_budget_usd, timeout=REVIEW_TIMEOUT,
                     max_turns=REVIEW_MAX_TURNS, runner=LOCAL_RUNNER, claude=None,
                     on_start=None):
     """Seam B's review sibling (R5-R51): one reviewer's `claude -p` in
@@ -1433,10 +1545,14 @@ def run_review_step(sandbox, prompt, model, *, timeout=REVIEW_TIMEOUT,
     outside the sandbox is checked). `claude` is the tests' stand-in; None
     leaves run_fix_step's own default, so this module's only binary name
     stays there (cm-c60). `on_start` is run_fix_step's: the caller's
-    handle on the running process, to kill its group when stopped."""
+    handle on the running process, to kill its group when stopped.
+    `max_budget_usd`, required, is run_fix_step's: the reviewer's hard cap
+    (cm-8ap.29), whose environment carries CLAUDE_CODE_MAX_OUTPUT_TOKENS as
+    the fix step's does."""
     started = time.monotonic()
     run = run_fix_step(sandbox, prompt, model=model, timeout=timeout, max_turns=max_turns,
-                       tools=REVIEW_TOOLS, runner=runner, on_start=on_start,
+                       tools=REVIEW_TOOLS, max_budget_usd=max_budget_usd, runner=runner,
+                       on_start=on_start,
                        **({"claude": claude} if claude is not None else {}))
     return ReviewStepRun(run, time.monotonic() - started)
 

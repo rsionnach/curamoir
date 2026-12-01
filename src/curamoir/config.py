@@ -116,7 +116,7 @@ DEFAULTS = {
     },
     "budget": {
         "monthly_ceiling_usd": 15,
-        "per_run_ceiling_usd": 2,
+        "per_run_ceiling_usd": 5,
         "on_ceiling": "pause",
         # Scheduled jobs are non-latency-sensitive by definition, and the Batch
         # API runs at 50%. Largest cost lever available, at no quality cost.

@@ -38,3 +38,48 @@ def error_max_turns(cost=0.02, num_turns=30):
     """A run stopped at `--max-turns`: no `result` at all."""
     return {**_COMMON, "subtype": "error_max_turns", "is_error": True,
             "num_turns": num_turns, "total_cost_usd": cost, "usage": dict(USAGE)}
+
+
+#: The keys the real CLI's payload carries beyond the documented set
+#: (CLI 2.1.333, the one real gate run of 2026-12-01, cm-8ap.29): taken from
+#: `.claude/r5-reports/cm-8ap.29-real-run/round-2/correctness-1.payload.json`,
+#: a real `error_max_turns` payload kept beside that run's record (local,
+#: not committed). The keys and the kinds of their values are that
+#: payload's; every value here is invented.
+_REAL_EXTRAS = {
+    "credential_expires_at": "2026-01-01T00:00:00.000Z",
+    "fast_mode_disabled_reason": "sdk_opt_in_required", "fast_mode_state": "off",
+    "permission_denials": [], "queued_turn_count": 0, "result_index": 0, "safety_stops": 0,
+    "subagent_stats": {"completed": 0, "failed": 0, "spawned": 0},
+    "uuid": "00000000-0000-4000-8000-000000000001",
+}
+
+
+def real_stop(subtype, terminal_reason, error, cost=1.5, num_turns=41, model="claude-opus-5"):
+    """A stop at one of the call's own limits as the real CLI reports it:
+    the documented fields, no `result`, and the real payload's extra keys
+    (_REAL_EXTRAS), with `stop_reason`, `terminal_reason`, `errors` and a
+    `modelUsage` entry for `model` (contextWindow and maxOutputTokens as
+    the 2026-12-01 probes measured them under `claude -p`)."""
+    return {**_COMMON, **_REAL_EXTRAS, "subtype": subtype, "is_error": True,
+            "num_turns": num_turns, "total_cost_usd": cost, "usage": dict(USAGE),
+            "stop_reason": "tool_use", "terminal_reason": terminal_reason, "errors": [error],
+            "modelUsage": {model: {"inputTokens": 80, "outputTokens": 900, "costUSD": cost,
+                                   "contextWindow": 1_000_000, "maxOutputTokens": 64_000}}}
+
+
+def real_max_turns(**options):
+    """`--max-turns` reached, keyed as the real payload is: subtype
+    `error_max_turns`, terminal_reason `max_turns`."""
+    return real_stop("error_max_turns", "max_turns", "Reached maximum number of turns (40)",
+                     **options)
+
+
+def real_max_budget(**options):
+    """`--max-budget-usd` reached. No run has shown this payload yet: its
+    subtype is the one expected (`error_max_budget_usd`, Rob, 2026-12-01),
+    on the real `error_max_turns` payload's keys; its terminal_reason
+    (`max_budget_usd`) is a guess, which FixStepRun.stop_reason reads only
+    by its `max_budget` prefix."""
+    return real_stop("error_max_budget_usd", "max_budget_usd",
+                     "Reached maximum budget ($1.00)", **options)

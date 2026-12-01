@@ -1154,8 +1154,8 @@ def _lens_entry_of(dispatch, attempts, parsed, runs):
 
 
 def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_step, runner,
-               timeout, max_turns, blocking=findings.BLOCKING_LENSES, floor=findings.DEFAULT_FLOOR,
-               claude=None, kept=None) -> Round1:
+               timeout, max_turns, max_budget_usd, blocking=findings.BLOCKING_LENSES,
+               floor=findings.DEFAULT_FLOOR, claude=None, kept=None) -> Round1:
     """Dispatch every lens at once on the one HEAD (R5-R2), retry a lens
     once if its call or its report fails and record it UNAVAILABLE on a
     second failure (R5-R9), merge the open sets deterministically (R5-R3)
@@ -1181,7 +1181,14 @@ def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_s
     returns as a non-zero exit, so its worker ends at once. `kept`, when
     given, is a dict that receives each lens's attempts as they finish
     (lens name -> list, as Round1.raw), so a caller can still write the
-    finished attempts' raw output when the round is stopped."""
+    finished attempts' raw output when the round is stopped.
+
+    `max_budget_usd` is each call's hard cap (fix_step.run_review_step's,
+    required since cm-8ap.29), the same for every lens and for a retry.
+    INTERIM: the caller (gate_job._round1) passes an equal share of what
+    remains of the round's budget; the per-lens share with the retry
+    given only what is left of it, and the headroom reserved by the
+    pre-check, are the next task's (Rob, 2026-12-01)."""
     started, clock = _now(), time.monotonic()
     calls = _Calls()
     kept = {} if kept is None else kept
@@ -1189,8 +1196,8 @@ def run_round1(sandbox, dispatches, *, head, n, run_review=fix_step.run_review_s
     def call(dispatch):
         try:
             return run_review(sandbox, dispatch.prompt, dispatch.model, timeout=timeout,
-                              max_turns=max_turns, runner=runner, claude=claude,
-                              on_start=calls.started)
+                              max_turns=max_turns, max_budget_usd=max_budget_usd,
+                              runner=runner, claude=claude, on_start=calls.started)
         finally:
             calls.done()
 

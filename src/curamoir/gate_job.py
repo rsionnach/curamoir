@@ -489,8 +489,9 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
     try:
         result = rounds.run_round1(review, dispatches, head=head, n=REVIEW_ROUND,
                                    runner=run.runner, timeout=review_options["timeout_seconds"],
-                                   max_turns=review_options["max_turns"], claude=CLAUDE,
-                                   kept=kept)
+                                   max_turns=review_options["max_turns"],
+                                   max_budget_usd=_interim_call_cap(remaining, dispatches),
+                                   claude=CLAUDE, kept=kept)
     except BaseException:
         # Stopped (Terminated, ^C): the round killed its running calls; the
         # attempts that finished were paid for, so their output is kept.
@@ -595,6 +596,19 @@ def _write_raw(directory: Path, raw: dict, notice) -> None:
     if skipped:
         notice(f"round 1's raw output could not all be written to {target}; skipped: "
                + "; ".join(skipped))
+
+
+def _interim_call_cap(remaining, dispatches):
+    """INTERIM (cm-8ap.29, until the gate's own caps replace it): each
+    reviewer call's `--max-budget-usd`, an equal share of what round 1 may
+    spend (_remaining), the same for a retry. It makes every reviewer call
+    capped now that fix_step requires a cap. It does not yet reserve the
+    turn headroom (budget.turn_headroom) or give a retry only what is left
+    of its lens's share; Rob's rulings of 2026-12-01 for the gate are the
+    next task's. The pre-check has passed by now, so `remaining` covers a
+    priced estimate above $0; a share that is not above $0 makes the call
+    raise ValueError, which the round records as a failed attempt."""
+    return remaining / max(1, len(dispatches))
 
 
 def _remaining(run, config, prices, notice):
