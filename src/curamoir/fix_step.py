@@ -1291,11 +1291,11 @@ class FixStepRun:
         (neither, or no payload). The caller records it and, for the gate,
         does not retry such a call (Rob, 2026-12-01, cm-8ap.29).
 
-        The budget stop is any `subtype` starting `error_max_budget`, or a
-        `terminal_reason` of `budget_exhausted` (or starting `max_budget`):
-        a probe of `--max-budget-usd` on 2026-12-01 (cm-8ap.29's notes)
-        gave subtype `error_max_budget_usd` and terminal_reason
-        `budget_exhausted`, with exit code 1. The turn stop is `subtype`
+        The budget stop is `subtype` `error_max_budget_usd` or
+        `terminal_reason` `budget_exhausted`, exactly the spellings a probe of
+        `--max-budget-usd` gave on 2026-12-01 (cm-8ap.29's notes, exit code
+        1); no other spelling is guessed at, since a guessed one traces to no
+        artefact (the R5 provenance read of cm-8ap.29's fix). The turn stop is `subtype`
         `error_max_turns` or `terminal_reason` `max_turns`, as the one real
         gate run's payload gave both (2026-12-01). The budget is checked
         first: a cap reached is the stop worth naming."""
@@ -1305,8 +1305,7 @@ class FixStepRun:
         subtype, terminal = payload.get("subtype"), payload.get("terminal_reason")
         subtype = subtype if isinstance(subtype, str) else ""
         terminal = terminal if isinstance(terminal, str) else ""
-        if (subtype.startswith("error_max_budget") or terminal == "budget_exhausted"
-                or terminal.startswith("max_budget")):
+        if subtype == "error_max_budget_usd" or terminal == "budget_exhausted":
             return MAX_BUDGET
         if subtype == "error_max_turns" or terminal == "max_turns":
             return MAX_TURNS

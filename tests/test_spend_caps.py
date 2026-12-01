@@ -188,13 +188,14 @@ def run_of(payload, exit_code=0):
     ({**claude_payloads.real_max_budget(), "terminal_reason": "other"}, MAX_BUDGET),
     # The probe's terminal_reason alone (2026-12-01).
     ({**claude_payloads.real_max_budget(), "subtype": "error_during_execution"}, MAX_BUDGET),
-    # Any error_max_budget* subtype, and any max_budget* terminal reason.
+    # Only the probed spellings: a near spelling is no stop (R5 provenance,
+    # cm-8ap.29's fix: a guessed spelling traces to no artefact).
     ({**claude_payloads.real_max_budget(), "subtype": "error_max_budget",
-      "terminal_reason": None}, MAX_BUDGET),
+      "terminal_reason": None}, None),
     ({**claude_payloads.real_max_turns(), "subtype": "x", "terminal_reason": "max_budget"},
-     MAX_BUDGET),
+     None),
     # The budget is named over the turns when a payload says both.
-    ({**claude_payloads.real_max_turns(), "terminal_reason": "max_budget_usd"}, MAX_BUDGET),
+    ({**claude_payloads.real_max_turns(), "terminal_reason": "budget_exhausted"}, MAX_BUDGET),
     (claude_payloads.success("ok"), None),
     (claude_payloads.is_error("boom"), None),
     ({**claude_payloads.real_max_turns(), "subtype": 7, "terminal_reason": ["max_turns"]},
@@ -203,7 +204,7 @@ def run_of(payload, exit_code=0):
       "terminal_reason": "completed"}, None),
 ], ids=["real-turns", "real-budget", "documented-turns", "turns-by-terminal-reason",
         "turns-by-subtype", "budget-by-subtype", "budget-by-terminal-reason",
-        "budget-subtype-prefix", "budget-terminal-prefix", "budget-over-turns", "success",
+        "near-budget-subtype", "near-budget-terminal", "budget-over-turns", "success",
         "is-error", "not-strings", "other-case"])
 def test_the_stop_reason_is_read_from_the_payload(payload, expected):
     assert run_of(payload).stop_reason() == expected
