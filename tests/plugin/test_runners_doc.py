@@ -666,10 +666,11 @@ def test_seam_b_s_payload_table_and_pricing_caveats():
          "optional", "the ledger; unsplit writes are priced at the 1-hour rate"),
         ("`total_cost_usd`", "expected", "the ledger, for the record (not the ceiling)"),
         ("`is_error`", "on an error, a real boolean `true`", "the sweep and the scan"),
-        ("`subtype`", "on an error, starting `error` (`error_max_turns`)",
-         "the sweep; the scan and the gate only to name a stop at the call's own limit"),
-        ("`terminal_reason`", "optional (`max_turns`, `max_budget...`)",
-         "the scan and the gate, to name a stop at the call's own limit"),
+        ("`subtype`", "on an error, starting `error` (`error_max_turns`, "
+         "`error_max_budget_usd`)",
+         "the sweep; the scan and the gate to name a stop at the call's own limit"),
+        ("`terminal_reason`", "optional (`max_turns`, `budget_exhausted`)",
+         "the sweep, the scan and the gate, to name a stop at the call's own limit"),
         ("`result`", "yes, for the scan", "the scan (its findings), the fix step (its replies)"),
     ]
     assert_whole(
@@ -692,6 +693,8 @@ def test_seam_b_s_payload_table_and_pricing_caveats():
     assert "subtype" not in scan_source and "run.stop_reason()" in scan_source
     assert _run('{"is_error": true, "terminal_reason": "max_turns"}').stop_reason() == (
         fix_step.MAX_TURNS)
+    assert _run('{"is_error": true, "terminal_reason": "budget_exhausted"}').stop_reason() == (
+        fix_step.MAX_BUDGET)
     # No usable usage: unrecorded, never zero.
     for stdout in ("", "{}", '{"usage": {"input_tokens": "3", "output_tokens": 4}}'):
         fields = sweep_job.line_cost_fields("m", fix_run=_run(stdout))

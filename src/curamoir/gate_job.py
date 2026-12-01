@@ -607,7 +607,10 @@ def _interim_call_cap(remaining, dispatches):
     of its lens's share; Rob's rulings of 2026-12-01 for the gate are the
     next task's. The pre-check has passed by now, so `remaining` covers a
     priced estimate above $0; a share that is not above $0 makes the call
-    raise ValueError, which the round records as a failed attempt."""
+    raise ValueError, which the round records as a failed attempt. With a
+    retry given the full share again, a round can spend up to about twice
+    what remains, plus a turn's overshoot per call: no real gate run is to
+    be made with it."""
     return remaining / max(1, len(dispatches))
 
 

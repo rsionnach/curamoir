@@ -55,7 +55,8 @@ _REAL_EXTRAS = {
 }
 
 
-def real_stop(subtype, terminal_reason, error, cost=1.5, num_turns=41, model="claude-opus-5"):
+def real_stop(subtype, terminal_reason, error, cost=1.5, num_turns=41, model="claude-opus-5",
+              stop_reason="tool_use"):
     """A stop at one of the call's own limits as the real CLI reports it:
     the documented fields, no `result`, and the real payload's extra keys
     (_REAL_EXTRAS), with `stop_reason`, `terminal_reason`, `errors` and a
@@ -63,7 +64,7 @@ def real_stop(subtype, terminal_reason, error, cost=1.5, num_turns=41, model="cl
     the 2026-12-01 probes measured them under `claude -p`)."""
     return {**_COMMON, **_REAL_EXTRAS, "subtype": subtype, "is_error": True,
             "num_turns": num_turns, "total_cost_usd": cost, "usage": dict(USAGE),
-            "stop_reason": "tool_use", "terminal_reason": terminal_reason, "errors": [error],
+            "stop_reason": stop_reason, "terminal_reason": terminal_reason, "errors": [error],
             "modelUsage": {model: {"inputTokens": 80, "outputTokens": 900, "costUSD": cost,
                                    "contextWindow": 1_000_000, "maxOutputTokens": 64_000}}}
 
@@ -75,11 +76,13 @@ def real_max_turns(**options):
                      **options)
 
 
-def real_max_budget(**options):
-    """`--max-budget-usd` reached. No run has shown this payload yet: its
-    subtype is the one expected (`error_max_budget_usd`, Rob, 2026-12-01),
-    on the real `error_max_turns` payload's keys; its terminal_reason
-    (`max_budget_usd`) is a guess, which FixStepRun.stop_reason reads only
-    by its `max_budget` prefix."""
-    return real_stop("error_max_budget_usd", "max_budget_usd",
-                     "Reached maximum budget ($1.00)", **options)
+def real_max_budget(cost=0.17, num_turns=1, **options):
+    """`--max-budget-usd` reached, as a probe of it gave (cm-8ap.29's notes,
+    2026-12-01: claude-sonnet-5, a $0.01 cap): subtype
+    `error_max_budget_usd`, terminal_reason `budget_exhausted`, is_error
+    true, stop_reason `end_turn`, one turn, `errors` naming the cap, no
+    `result`, and a cost far over the cap (the first turn always runs).
+    The CLI exited 1. On the real payload's other keys; values invented."""
+    return real_stop("error_max_budget_usd", "budget_exhausted",
+                     "Reached maximum budget ($0.01)", cost=cost, num_turns=num_turns,
+                     stop_reason="end_turn", **options)

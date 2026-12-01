@@ -319,7 +319,9 @@ which line each path records).
    `result.for_agent(sandbox.work_list)`, which leaves out what the runner
    handled, and from `base_principles(sandbox)`; report `result.skipped` as
    unfixed, with each reason.
-4. Run the fix step in it: `fix_step.run_fix_step(sandbox, prompt)`, which
+4. Run the fix step in it: `fix_step.run_fix_step(sandbox, prompt,
+   max_budget_usd=cap)`, the cap being what remains of the run's ceiling
+   less a turn's headroom (sweep_job, "The call's cap"; cm-8ap.29), which
    snapshots the sandbox (FixStepRun.git_state) before the agent starts,
    so after the remedies; the review still sees their deletions, because
    it diffs against the base commit. A fix step that did not finish (it

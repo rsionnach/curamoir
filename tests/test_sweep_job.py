@@ -1172,7 +1172,7 @@ def test_a_scan_with_no_cap_left_is_not_started(tmp_path, no_real_gh, monkeypatc
     assert line["outcome"] == REFUSED and line["reason"] == Reason.BUDGET.value
     assert line["message"].startswith("the tier-1 scan was not started: the $0.92 per-run "
                                       "ceiling")
-    assert "$0.92 one turn of claude-sonnet-5" in line["message"]
+    assert "$0.92 one turn of 'claude-sonnet-5'" in line["message"]
     assert not log.exists() and fix_caps == []
     assert no_cost_fields(line) and "tier1" not in line
 

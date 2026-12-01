@@ -191,9 +191,10 @@ MAX_FINDINGS = 50
 SCAN_MAX_TURNS = 30
 SCAN_TIMEOUT = 900
 
-#: How a FAILED scan's reason names the call's own limit that stopped it
-#: (fix_step.FixStepRun.stop_reason).
-_STOPPED = {MAX_BUDGET: "reached its budget cap", MAX_TURNS: "reached its turn limit"}
+#: How a FAILED scan's reason, and the sweep's fix-step failure
+#: (sweep_job._unfinished), name the call's own limit that stopped it
+#: (fix_step.FixStepRun.stop_reason), so the two calls word it alike.
+STOPPED_BY = {MAX_BUDGET: "reached its budget cap", MAX_TURNS: "reached its turn limit"}
 
 #: The files a scan may choose: those whose changes the scope check can
 #: review in full (fix_scope parses Python and reads JS/TS declarations).
@@ -984,7 +985,7 @@ def run_tier1_scan(sandbox, plan, held_paths, entries, *, max_budget_usd, cap=No
     if run.timed_out or run.exit_code != 0 or payload.get("is_error") is True or stopped:
         # A stop at the call's own cap or turn limit is named, so the line
         # says why the scan has no reply (cm-8ap.29).
-        why = ("timed out" if run.timed_out else _STOPPED.get(stopped)
+        why = ("timed out" if run.timed_out else STOPPED_BY.get(stopped)
                or f"exited {run.exit_code}")
         return Tier1Scan(**failed, reason=f"the tier-1 scan {why}")
     try:

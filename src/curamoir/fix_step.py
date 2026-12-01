@@ -206,7 +206,8 @@ the result as if the prompt had said nothing.
   `max_budget_usd` (Rob, 2026-12-01, cm-8ap.29: the one real gate run spent
   USD 17.83 against a USD 5 ceiling, and nothing bounded a running call).
   Print mode only, and checked after each turn, so one turn can overshoot
-  it: each caller sets the cap below what remains of its ceiling by
+  it (a probe on 2026-12-01 overshot a $0.01 cap ~17x in its first turn,
+  and exited 1): each caller sets the cap below what remains of its ceiling by
   budget.turn_headroom, which assumes the reply is bounded by
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS`, so run_fix_step sets that variable to
   budget.OUTPUT_CAP_TOKENS in every call's environment (both shown to work
@@ -1290,19 +1291,22 @@ class FixStepRun:
         (neither, or no payload). The caller records it and, for the gate,
         does not retry such a call (Rob, 2026-12-01, cm-8ap.29).
 
-        The budget stop is any `subtype` starting `error_max_budget` (the
-        CLI's is expected to be `error_max_budget_usd`; no run has shown it
-        yet), or a `terminal_reason` starting `max_budget`. The turn stop
-        is `subtype` `error_max_turns` or `terminal_reason` `max_turns`, as
-        the one real gate run's payload gave both (2026-12-01). The budget
-        is checked first: a cap reached is the stop worth naming."""
+        The budget stop is any `subtype` starting `error_max_budget`, or a
+        `terminal_reason` of `budget_exhausted` (or starting `max_budget`):
+        a probe of `--max-budget-usd` on 2026-12-01 (cm-8ap.29's notes)
+        gave subtype `error_max_budget_usd` and terminal_reason
+        `budget_exhausted`, with exit code 1. The turn stop is `subtype`
+        `error_max_turns` or `terminal_reason` `max_turns`, as the one real
+        gate run's payload gave both (2026-12-01). The budget is checked
+        first: a cap reached is the stop worth naming."""
         payload = self.payload()
         if payload is None:
             return None
         subtype, terminal = payload.get("subtype"), payload.get("terminal_reason")
         subtype = subtype if isinstance(subtype, str) else ""
         terminal = terminal if isinstance(terminal, str) else ""
-        if subtype.startswith("error_max_budget") or terminal.startswith("max_budget"):
+        if (subtype.startswith("error_max_budget") or terminal == "budget_exhausted"
+                or terminal.startswith("max_budget")):
             return MAX_BUDGET
         if subtype == "error_max_turns" or terminal == "max_turns":
             return MAX_TURNS

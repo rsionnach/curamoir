@@ -802,7 +802,8 @@ def test_a_scan_stopped_by_its_own_limit_says_which(tmp_path, payload, why):
     FAILED with that named (fix_step.FixStepRun.stop_reason), its cost
     kept, rather than "exited 0"."""
     repo = tier1_repo(tmp_path)
-    claude, log = fake_claude(tmp_path, "scan", None, payload=payload)
+    # Exit 1, as the CLI exits on a budget stop (the probe of 2026-12-01).
+    claude, log = fake_claude(tmp_path, "scan", None, payload=payload, exit_code=1)
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         lint_sandbox(sandbox)
         scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude,

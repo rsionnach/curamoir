@@ -108,9 +108,10 @@ def test_a_cap_that_is_not_a_finite_amount_above_0_is_refused(tmp_path, cap):
         budget_flag_value(cap)
 
 
-def env_stand_in(tmp_path, payload=None):
+def env_stand_in(tmp_path, payload=None, exit_code=0):
     """A stand-in `claude`: logs its argv and CLAUDE_CODE_MAX_OUTPUT_TOKENS
-    (or None), and prints `payload` (a documented success by default)."""
+    (or None), prints `payload` (a documented success by default) and
+    exits `exit_code`."""
     script = tmp_path / "bin" / "claude"
     script.parent.mkdir(parents=True, exist_ok=True)
     log = tmp_path / "bin" / "call.json"
@@ -120,7 +121,8 @@ def env_stand_in(tmp_path, payload=None):
         "import json, os, sys\n"
         f"open({str(log)!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], "
         f"'output_cap': os.environ.get({OUTPUT_TOKENS_VARIABLE!r})}}))\n"
-        f"print(json.dumps({payload!r}))\n", encoding="utf-8")
+        f"print(json.dumps({payload!r}))\n"
+        f"sys.exit({exit_code})\n", encoding="utf-8")
     script.chmod(0o755)
     return str(script), log
 
@@ -184,6 +186,7 @@ def run_of(payload, exit_code=0):
     ({**claude_payloads.real_max_turns(), "subtype": "error_during_execution"}, MAX_TURNS),
     ({**claude_payloads.real_max_turns(), "terminal_reason": None}, MAX_TURNS),
     ({**claude_payloads.real_max_budget(), "terminal_reason": "other"}, MAX_BUDGET),
+    # The probe's terminal_reason alone (2026-12-01).
     ({**claude_payloads.real_max_budget(), "subtype": "error_during_execution"}, MAX_BUDGET),
     # Any error_max_budget* subtype, and any max_budget* terminal reason.
     ({**claude_payloads.real_max_budget(), "subtype": "error_max_budget",
@@ -225,7 +228,8 @@ def test_a_review_stopped_by_its_own_limit_names_it(payload, failure, exit_code)
 
 
 def test_a_stopped_review_run_end_to_end_names_its_cap(sandboxed, tmp_path):
-    claude, _ = env_stand_in(tmp_path, claude_payloads.real_max_budget(cost=1.7))
+    # Exit 1, as the CLI exits on a budget stop (the probe, 2026-12-01).
+    claude, _ = env_stand_in(tmp_path, claude_payloads.real_max_budget(cost=1.7), exit_code=1)
 
     run = run_review_step(sandboxed, "p", "m", claude=claude, max_budget_usd=1.0)
 
@@ -264,7 +268,7 @@ def test_the_refusal_says_which_call_and_why():
     assert message.startswith("the fix step was not started: ")
     assert "$5.00 per-run ceiling" in message and "budget.per_run_ceiling_usd" in message
     assert "leaves $0.50" in message and "($4.50," in message
-    assert "$0.92 one turn of claude-sonnet-5" in message
+    assert "$0.92 one turn of 'claude-sonnet-5'" in message
 
 
 def test_the_shipped_ceilings():

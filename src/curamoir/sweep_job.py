@@ -85,8 +85,9 @@ the snapshot follows it.
   fix_counts.ledger_fields (FIX_RECORDS); publish.PublishRefused, nothing
   pushed (PUBLISH).
 - Failures: the fix step did not finish (it could not start, timed out,
-  exited non-zero, or its payload is missing, `is_error`, or has a
-  `subtype` starting with "error", as `error_max_turns` does): no review,
+  was stopped by its own spend cap or turn limit (FixStepRun.stop_reason,
+  named whatever its exit code), exited non-zero, or its payload is
+  missing, `is_error`, or has a `subtype` starting with "error"): no review,
   since a stopped agent may have left a file half-written and gave no
   reply to credit tier-1 fixes by; the fix step changed nothing
   (NOTHING_CHANGED: work remains), or, when the remedies left the agent
@@ -225,6 +226,7 @@ from curamoir.sweep import LintUntrusted
 from curamoir.sweep_pr import commit_message, final_body, pr_title, sweep_branch
 from curamoir.tier1 import (
     SCAN_TIMEOUT,
+    STOPPED_BY,
     ScanRefused,
     Tier1Plan,
     Tier1Scan,
@@ -326,7 +328,11 @@ def spent_on(scan, cap_usd):
     against the run's ceiling: nothing when it made no call
     (Tier1Scan.called), its reported `cost_usd` when it gave one, and
     otherwise its whole cap (cm-8ap.29), since a call that started and
-    reported no cost may have spent up to it."""
+    reported no cost may have spent up to it. Not the cap plus a turn's
+    headroom, though such a call may have overshot by that much: with the
+    sweep's two calls it makes no difference (an unreported scan already
+    leaves the fix step a cap of $0), but a third call after them would
+    have to count it."""
     if not scan.called:
         return 0.0
     return scan.cost_usd if scan.cost_usd is not None else cap_usd
@@ -340,7 +346,7 @@ def budget_refusal(call, model, ceiling_usd, spent_usd, headroom_usd):
     return (f"{call} was not started: the ${ceiling_usd:.2f} per-run ceiling "
             f"(budget.per_run_ceiling_usd) leaves ${max(left, 0):.2f} after this run's "
             f"earlier calls (${spent_usd:.2f}, a call that reported no cost counted as its "
-            f"whole cap), which is not above the ${headroom_usd:.2f} one turn of {model} "
+            f"whole cap), which is not above the ${headroom_usd:.2f} one turn of {model!r} "
             "can overshoot a cap by, so no spend cap above $0 is left for it")
 
 
@@ -849,7 +855,8 @@ class _Fix:
 
 def _unfinished(fix_run):
     """Why the fix step did not finish, or "" when it did (module docstring,
-    "What each outcome writes"): it could not start, timed out, exited
+    "What each outcome writes"): it could not start, timed out, was stopped
+    by its own spend cap or turn limit (named as tier1 names it), exited
     non-zero, or printed no payload, or one whose `is_error` is anything
     but False (absent is False) or whose `subtype` starts with "error" in
     any case (`error_max_turns`). What it said on stderr is quoted redacted
@@ -860,6 +867,13 @@ def _unfinished(fix_run):
         return fix_run.stderr.strip() or "the fix step could not start"
     if fix_run.timed_out:
         return "the fix step timed out, so nothing it left was reviewed or opened as a PR"
+    # Before the exit code: the CLI exits 1 on a budget stop (cm-8ap.29),
+    # and the line must say which limit stopped the step, as the scan's does.
+    stopped = STOPPED_BY.get(fix_run.stop_reason())
+    if stopped:
+        said = github.quote_output(fix_run.stderr)
+        return (f"the fix step {stopped}, so nothing it left was reviewed or opened as a PR"
+                + (f" (it said: {said})" if said else ""))
     payload = fix_run.payload()
     # Finished only with `is_error` exactly False (or absent) and no
     # `subtype` starting "error", in any case (`error_max_turns`,
