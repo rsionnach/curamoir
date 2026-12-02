@@ -174,7 +174,7 @@ def test_the_work_list_document_is_what_the_cli_prints(swept, capsys):
 # --- the command line -------------------------------------------------------------------
 
 def test_the_fix_step_can_read_and_edit_and_nothing_else(tmp_path):
-    argv = fix_step_argv("the prompt", "claude-sonnet-5", tmp_path)
+    argv = fix_step_argv("the prompt", "claude-sonnet-5", tmp_path, max_budget_usd=1.0)
 
     def value(flag):
         return argv[argv.index(flag) + 1]
@@ -201,7 +201,7 @@ def test_the_settings_register_the_plugins_pretooluse_hooks_and_nothing_else(tmp
     PreToolUse entries exactly (matcher and timeout included), with the
     plugin root written in, and no other event. Stop above all, which would
     write into the sandbox (cm-sto)."""
-    argv = fix_step_argv("the prompt", "m", tmp_path)
+    argv = fix_step_argv("the prompt", "m", tmp_path, max_budget_usd=1.0)
 
     settings = json.loads(argv[argv.index("--settings") + 1])
     registered = json.loads((REPO_ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))
@@ -397,7 +397,7 @@ def test_the_allow_rules_reach_only_the_repo(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     real = os.path.realpath(repo)
-    argv = fix_step_argv("the prompt", "m", repo)
+    argv = fix_step_argv("the prompt", "m", repo, max_budget_usd=1.0)
     rules = argv[argv.index("--allowedTools") + 1].split(",")
 
     assert rules == [f"Read(/{real}/**)", f"Edit(/{real}/**)"]
@@ -445,7 +445,7 @@ def test_the_git_deny_rules_reach_the_command_line_exactly(tmp_path):
     real = os.path.realpath(repo)
     assert real == str(repo)
 
-    argv = fix_step_argv("p", "m", repo)
+    argv = fix_step_argv("p", "m", repo, max_budget_usd=1.0)
 
     assert argv[argv.index("--disallowedTools") + 1] == (
         f"mcp__*,Read(/{real}/.git),Read(/{real}/.git/**),"
@@ -537,7 +537,7 @@ def test_the_fix_step_runs_in_the_sandbox_on_the_bases_cheap_model(tmp_path):
     claude, log = fake_claude(tmp_path)
 
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
-        run = run_fix_step(sandbox, "the prompt", claude=str(claude))
+        run = run_fix_step(sandbox, "the prompt", claude=str(claude), max_budget_usd=1.0)
         real = os.path.realpath(sandbox.path)
 
     call = json.loads(log.read_text(encoding="utf-8"))
@@ -555,7 +555,7 @@ def test_the_fix_step_runs_only_in_a_sandbox(swept, tmp_path):
     claude, log = fake_claude(tmp_path)
 
     with pytest.raises(GitGuardError, match="sandbox"):
-        run_fix_step(repo, "p", model="m", claude=str(claude))
+        run_fix_step(repo, "p", model="m", claude=str(claude), max_budget_usd=1.0)
     assert not log.exists()
 
 
@@ -563,7 +563,8 @@ def test_a_scoped_fix_from_the_fix_step_passes_review(sandboxed, tmp_path):
     claude, _ = fake_claude(tmp_path, edits=[(BILLING, 'print("calculating line total")',
                                               'logger.info("calculating line total")')])
 
-    run = run_fix_step(sandboxed, prompt_for(sandboxed), model="m", claude=str(claude))
+    run = run_fix_step(sandboxed, prompt_for(sandboxed), model="m", claude=str(claude),
+                       max_budget_usd=1.0)
     result = verify_fix(sandboxed, git_state=run.git_state)
 
     assert result.ok and result.paths == (BILLING,), result.render()
@@ -576,7 +577,8 @@ def test_an_agent_that_ignores_the_prompt_is_caught_by_review_anyway(sandboxed, 
     claude, _ = fake_claude(tmp_path, edits=[(BILLING, "return total * (1 - percent)",
                                               "return total * (1 - percent / 100)")])
 
-    run = run_fix_step(sandboxed, prompt_for(sandboxed), model="m", claude=str(claude))
+    run = run_fix_step(sandboxed, prompt_for(sandboxed), model="m", claude=str(claude),
+                       max_budget_usd=1.0)
 
     result = verify_fix(sandboxed, git_state=run.git_state)
     assert [(b.kind, b.line) for b in result.breaches] == [(OUTSIDE_VIOLATION, 22)]
@@ -588,7 +590,7 @@ def test_an_agent_that_edits_the_sandboxs_git_config_is_caught_before_git_runs(
     claude, _ = fake_claude(tmp_path, edits=[(".git/config", "[core]",
                                               f"[core]\n\tfsmonitor = touch {marker}")])
 
-    run = run_fix_step(sandboxed, "p", model="m", claude=str(claude))
+    run = run_fix_step(sandboxed, "p", model="m", claude=str(claude), max_budget_usd=1.0)
     result = verify_fix(sandboxed, git_state=run.git_state)
 
     assert result.kinds() == (GIT_INTERNALS_CHANGED,)
@@ -602,7 +604,7 @@ def test_the_fix_step_is_given_no_git_environment(sandboxed, tmp_path, monkeypat
     monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.fsmonitor'='true'")
     claude, log = fake_claude(tmp_path)
 
-    run_fix_step(sandboxed, "p", model="m", claude=str(claude))
+    run_fix_step(sandboxed, "p", model="m", claude=str(claude), max_budget_usd=1.0)
 
     assert json.loads(log.read_text(encoding="utf-8"))["git_env"] == []
 
@@ -610,7 +612,8 @@ def test_the_fix_step_is_given_no_git_environment(sandboxed, tmp_path, monkeypat
 def test_a_fix_step_that_hangs_is_stopped_at_the_timeout(sandboxed, tmp_path):
     claude, _ = fake_claude(tmp_path, sleep=30)
 
-    run = run_fix_step(sandboxed, "p", model="m", claude=str(claude), timeout=1)
+    run = run_fix_step(sandboxed, "p", model="m", claude=str(claude), timeout=1,
+                       max_budget_usd=1.0)
 
     assert run.timed_out and run.exit_code is None and run.payload() is None
 
@@ -627,7 +630,8 @@ def test_a_timed_out_fix_step_takes_its_whole_process_group_with_it(
     claude, _ = fake_claude(tmp_path, sleep=30, background=f"sleep 2; touch {marker}")
     options = HOSTED_FIX if hosted else {}
 
-    run = run_fix_step(sandboxed, "p", model="m", claude=str(claude), timeout=1, **options)
+    run = run_fix_step(sandboxed, "p", model="m", claude=str(claude), timeout=1, **options,
+                       max_budget_usd=1.0)
     time.sleep(3)
 
     assert run.timed_out
@@ -635,7 +639,8 @@ def test_a_timed_out_fix_step_takes_its_whole_process_group_with_it(
 
 
 def test_a_missing_claude_is_reported_not_raised(sandboxed, tmp_path):
-    run = run_fix_step(sandboxed, "p", model="m", claude=str(tmp_path / "no-such-claude"))
+    run = run_fix_step(sandboxed, "p", model="m", claude=str(tmp_path / "no-such-claude"),
+                       max_budget_usd=1.0)
 
     assert run.exit_code is None and "could not start" in run.stderr
     assert run.git_state is not None
@@ -662,7 +667,7 @@ def test_an_owner_include_path_cannot_carry_a_filter_into_the_review(tmp_path):
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         sandbox.work_list = SimpleNamespace(items=[V("m.py", 1)], tier1=())
         sandbox.rules = ()
-        run = run_fix_step(sandbox, "p", model="m", claude=str(claude))
+        run = run_fix_step(sandbox, "p", model="m", claude=str(claude), max_budget_usd=1.0)
         result = verify_fix(sandbox, git_state=run.git_state)
         sandbox.patch(("m.py",))
 
@@ -691,7 +696,7 @@ def test_a_file_written_under_an_ignored_directory_is_refused(tmp_path):
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         sandbox.work_list = SimpleNamespace(items=[V("m.py", 1)], tier1=())
         sandbox.rules = ()
-        run = run_fix_step(sandbox, "p", model="m", claude=str(claude))
+        run = run_fix_step(sandbox, "p", model="m", claude=str(claude), max_budget_usd=1.0)
         result = verify_fix(sandbox, git_state=run.git_state)
 
     assert {(b.kind, b.path) for b in result.breaches} == {
@@ -709,7 +714,8 @@ def test_a_permission_the_agent_writes_into_principles_grants_nothing(sandboxed,
         (BILLING, "def line_total(unit_price, quantity):",
          "def line_total(unit_price, quantity, log=None):")])
 
-    run = run_fix_step(sandboxed, prompt_for(sandboxed), model="m", claude=str(claude))
+    run = run_fix_step(sandboxed, prompt_for(sandboxed), model="m", claude=str(claude),
+                       max_budget_usd=1.0)
     result = verify_fix(sandboxed, git_state=run.git_state)
 
     assert "permits" in (sandboxed.path / PRINCIPLES).read_text(encoding="utf-8")
@@ -732,7 +738,7 @@ def test_before_call_runs_only_after_the_snapshot(sandboxed, monkeypatch):
 
     with pytest.raises(GitGuardError, match="did not finish"):
         run_fix_step(sandboxed, "p", model="m", claude="/nonexistent/claude",
-                     before_call=lambda: called.append(True))
+                     before_call=lambda: called.append(True), max_budget_usd=1.0)
     assert called == []
 
 
@@ -754,14 +760,14 @@ def test_a_job_toolset_with_any_tool_outside_the_shell_free_list_is_refused(tmp_
     and a shell only once an OS sandbox is verified (cm-4w5) or on a hosted
     runner (the by-runner-kind tests below)."""
     with pytest.raises(ValueError, match="sandbox"):
-        fix_step_argv("p", "m", tmp_path, tools=("Read", tool))
+        fix_step_argv("p", "m", tmp_path, tools=("Read", tool), max_budget_usd=1.0)
 
 
 def test_every_local_job_toolset_is_shell_free(tmp_path):
     from curamoir.tier1 import SCAN_TOOLS
 
     for tools in (FIX_TOOLS, SCAN_TOOLS):
-        fix_step_argv("p", "m", tmp_path, tools=tools)
+        fix_step_argv("p", "m", tmp_path, tools=tools, max_budget_usd=1.0)
         assert set(tools) <= SHELL_FREE_TOOLS
 
 
@@ -984,13 +990,15 @@ HOSTED_FIX = {"tools": HOSTED_FIX_TOOLS, "runner": HOSTED, "test_command": PYTES
 NO_TESTS_SENTENCE = "No test command is available to you, so do not run tests"
 
 
-def pre_e14_argv(prompt, model, repo, tools, max_turns=60, claude="claude"):
+def pre_e14_argv(prompt, model, repo, tools, max_turns=60, claude="claude",
+                 max_budget="1.0000"):
     """fix_step_argv's command line as 3f50a3f's code built it (the last
     commit before E14 to touch fix_step.py), transcribed flag for flag from
     that function's return statement: the local runner's argv must stay
     exactly this (the direction's §8, acceptance 3). The rule helpers are
     called, not copied: E14.3 does not change them, and the tests above pin
-    what they return."""
+    what they return. One flag is added since, on both runner kinds alike:
+    cm-8ap.29's `--max-budget-usd` (Rob, 2026-12-01), after `--max-turns`."""
     allowed = tuple(tool for tool in ("Read", "Edit") if tool in tools)
     return [
         claude, "-p", prompt,
@@ -1005,6 +1013,7 @@ def pre_e14_argv(prompt, model, repo, tools, max_turns=60, claude="claude"):
         "--disable-slash-commands",
         "--no-session-persistence",
         "--max-turns", str(max_turns),
+        "--max-budget-usd", max_budget,
         "--output-format", "json",
     ]
 
@@ -1025,7 +1034,7 @@ def test_the_local_argv_is_the_pre_e14_argv(tmp_path, runner, tools):
     options = {} if runner is None else {"runner": runner}
 
     argv = fix_step_argv("the prompt", "m", tmp_path, max_turns=7, claude="/bin/c",
-                         tools=toolset, **options)
+                         tools=toolset, **options, max_budget_usd=1.0)
 
     assert argv == pre_e14_argv("the prompt", "m", tmp_path, toolset, max_turns=7,
                                 claude="/bin/c")
@@ -1041,7 +1050,7 @@ def test_the_hosted_fix_step_differs_from_local_only_by_bash_and_its_allow_rule(
     settings and hooks never load), the E0-R5 denylist through --settings
     (cm-60c: without it `rm -rf build` ran), the clone-scoped Read/Edit
     rules and the .git deny rules."""
-    argv = fix_step_argv("the prompt", "m", tmp_path, **HOSTED_FIX)
+    argv = fix_step_argv("the prompt", "m", tmp_path, **HOSTED_FIX, max_budget_usd=1.0)
 
     def value(flag):
         return argv[argv.index(flag) + 1]
@@ -1068,9 +1077,10 @@ def test_the_hosted_scan_argv_is_the_local_scan_argv(tmp_path):
     (3f50a3f's): no Bash, no Edit, --restricted and the denylist."""
     from curamoir.tier1 import SCAN_TOOLS
 
-    argv = fix_step_argv("p", "m", tmp_path, tools=SCAN_TOOLS, runner=HOSTED)
+    argv = fix_step_argv("p", "m", tmp_path, tools=SCAN_TOOLS, runner=HOSTED,
+                         max_budget_usd=1.0)
 
-    assert argv == fix_step_argv("p", "m", tmp_path, tools=SCAN_TOOLS)
+    assert argv == fix_step_argv("p", "m", tmp_path, tools=SCAN_TOOLS, max_budget_usd=1.0)
     assert argv == pre_e14_argv("p", "m", tmp_path, SCAN_TOOLS)
 
 
@@ -1090,9 +1100,10 @@ def test_the_hosted_toolset_is_refused_on_the_local_runner(tmp_path):
     run (or a run whose runner was not passed) is refused, not run with
     Bash and no OS sandbox."""
     with pytest.raises(ValueError, match=r"OS sandbox.*CURAMOIR_RUNNER=hosted"):
-        fix_step_argv("p", "m", tmp_path, tools=HOSTED_FIX_TOOLS)
+        fix_step_argv("p", "m", tmp_path, tools=HOSTED_FIX_TOOLS, max_budget_usd=1.0)
     with pytest.raises(ValueError, match="Bash"):
-        fix_step_argv("p", "m", tmp_path, tools=HOSTED_FIX_TOOLS, runner=LOCAL_RUNNER)
+        fix_step_argv("p", "m", tmp_path, tools=HOSTED_FIX_TOOLS, runner=LOCAL_RUNNER,
+                      max_budget_usd=1.0)
 
 
 @pytest.mark.parametrize("tools, hinted", [
@@ -1104,7 +1115,7 @@ def test_the_local_refusal_names_the_hosted_runner_only_for_bash(tmp_path, tools
     only when Bash is among the refused tools: for PowerShell or Write the
     hint would point at a runner that refuses them too."""
     with pytest.raises(ValueError, match="OS sandbox") as refused:
-        fix_step_argv("p", "m", tmp_path, tools=tools)
+        fix_step_argv("p", "m", tmp_path, tools=tools, max_budget_usd=1.0)
     assert ("CURAMOIR_RUNNER=hosted" in str(refused.value)) is hinted
 
 
@@ -1115,7 +1126,8 @@ def test_the_hosted_runner_permits_bash_and_nothing_else_new(tmp_path, tool):
     expected), the web, another shell or an unknown tool is refused on
     hosted as on local."""
     with pytest.raises(ValueError, match="hosted runner") as refused:
-        fix_step_argv("p", "m", tmp_path, tools=(*HOSTED_FIX_TOOLS, tool), runner=HOSTED)
+        fix_step_argv("p", "m", tmp_path, tools=(*HOSTED_FIX_TOOLS, tool), runner=HOSTED,
+                      max_budget_usd=1.0)
     assert tool in str(refused.value)
 
 
@@ -1128,8 +1140,8 @@ def test_run_fix_step_builds_the_argv_for_its_runner(sandboxed, tmp_path):
     claude, _ = fake_claude(tmp_path)
 
     hosted = run_fix_step(sandboxed, "p", model="m", claude=str(claude),
-                          **HOSTED_FIX)
-    local = run_fix_step(sandboxed, "p", model="m", claude=str(claude))
+                          **HOSTED_FIX, max_budget_usd=1.0)
+    local = run_fix_step(sandboxed, "p", model="m", claude=str(claude), max_budget_usd=1.0)
 
     assert "--restricted" in hosted.argv and "Bash" in hosted.argv[hosted.argv.index(
         "--tools") + 1]
@@ -1171,7 +1183,7 @@ def test_neither_hosted_call_loads_the_clones_project_settings(tmp_path):
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         assert (sandbox.path / ".claude" / "settings.json").is_file()
         runs = [run_fix_step(sandbox, "p", model="m", claude=str(claude), tools=tools,
-                             runner=HOSTED, test_command=PYTEST)
+                             runner=HOSTED, test_command=PYTEST, max_budget_usd=1.0)
                 for tools in (SCAN_TOOLS, HOSTED_FIX_TOOLS)]
 
     for run in runs:
@@ -1318,7 +1330,8 @@ def test_git_run_by_the_hosted_agent_refuses_the_whole_run(sandboxed, tmp_path, 
 
     claude, _ = fake_claude(tmp_path, edits=[LOGGER_FIX], commands=[command])
 
-    run = run_fix_step(sandboxed, "p", model="m", claude=str(claude), **HOSTED_FIX)
+    run = run_fix_step(sandboxed, "p", model="m", claude=str(claude), **HOSTED_FIX,
+                       max_budget_usd=1.0)
     result = verify_fix(sandboxed, git_state=run.git_state)
 
     assert run.exit_code == 0
@@ -1339,9 +1352,10 @@ def test_the_hosted_fix_step_gets_the_test_environment_and_the_local_one_does_no
     monkeypatch.setenv("PYTEST_ADDOPTS", "-x")
     claude, log = fake_claude(tmp_path)
 
-    run_fix_step(sandboxed, "p", model="m", claude=str(claude))
+    run_fix_step(sandboxed, "p", model="m", claude=str(claude), max_budget_usd=1.0)
     local = json.loads(log.read_text(encoding="utf-8"))["test_env"]
-    run_fix_step(sandboxed, "p", model="m", claude=str(claude), **HOSTED_FIX)
+    run_fix_step(sandboxed, "p", model="m", claude=str(claude), **HOSTED_FIX,
+                 max_budget_usd=1.0)
     hosted = json.loads(log.read_text(encoding="utf-8"))["test_env"]
 
     assert local == {"CI": None, "PYTEST_ADDOPTS": "-x", "PYTHONDONTWRITEBYTECODE": None,
@@ -1360,7 +1374,8 @@ def test_an_inherited_cache_off_is_not_added_twice(sandboxed, tmp_path, monkeypa
     monkeypatch.setenv("PYTEST_ADDOPTS", inherited)
     claude, log = fake_claude(tmp_path)
 
-    run_fix_step(sandboxed, "p", model="m", claude=str(claude), **HOSTED_FIX)
+    run_fix_step(sandboxed, "p", model="m", claude=str(claude), **HOSTED_FIX,
+                 max_budget_usd=1.0)
 
     seen = json.loads(log.read_text(encoding="utf-8"))["test_env"]
     assert seen["PYTEST_ADDOPTS"] == inherited
@@ -1375,7 +1390,8 @@ def test_the_hosted_scans_process_gets_the_local_environment(sandboxed, tmp_path
         monkeypatch.delenv(name, raising=False)
     claude, log = fake_claude(tmp_path)
 
-    run_fix_step(sandboxed, "p", model="m", claude=str(claude), tools=SCAN_TOOLS, runner=HOSTED)
+    run_fix_step(sandboxed, "p", model="m", claude=str(claude), tools=SCAN_TOOLS, runner=HOSTED,
+                 max_budget_usd=1.0)
 
     assert json.loads(log.read_text(encoding="utf-8"))["test_env"] == dict.fromkeys(
         sorted(LOGGED_ENVIRONMENT))
@@ -1386,7 +1402,8 @@ def test_with_no_pytest_options_inherited_the_hosted_one_is_the_cache_off_alone(
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     claude, log = fake_claude(tmp_path)
 
-    run_fix_step(sandboxed, "p", model="m", claude=str(claude), **HOSTED_FIX)
+    run_fix_step(sandboxed, "p", model="m", claude=str(claude), **HOSTED_FIX,
+                 max_budget_usd=1.0)
 
     assert json.loads(log.read_text(encoding="utf-8"))["test_env"]["PYTEST_ADDOPTS"] == (
         "-p no:cacheprovider")
@@ -1457,11 +1474,11 @@ def test_a_command_redaction_would_change_gets_no_bash_and_is_not_shown(
     assert NO_TESTS_SENTENCE in flat(hosted) and command not in hosted
     assert TOKEN_SHAPED not in hosted
     argv = fix_step_argv(hosted, "m", tmp_path, tools=FIX_TOOLS, runner=HOSTED,
-                         test_command=command)
+                         test_command=command, max_budget_usd=1.0)
     assert not any(command in arg for arg in argv)
     with pytest.raises(ValueError, match="Bash cannot be approved"):  # never a bare `Bash`
         fix_step_argv(hosted, "m", tmp_path, tools=HOSTED_FIX_TOOLS, runner=HOSTED,
-                      test_command=command)
+                      test_command=command, max_budget_usd=1.0)
 
 
 def test_a_command_no_rule_can_name_is_not_offered_in_the_hosted_prompt(sandboxed):
@@ -1517,7 +1534,8 @@ def test_the_hosted_environment_keeps_a_test_runs_debris_out_of_the_clone(
     claude, _ = fake_claude(tmp_path, edits=[edit], commands=[SAMPLE_TESTS])
     options = HOSTED_FIX if hosted else {}
 
-    run = run_fix_step(sandboxed, "p", model="m", claude=str(claude), **options)
+    run = run_fix_step(sandboxed, "p", model="m", claude=str(claude), **options,
+                       max_budget_usd=1.0)
 
     assert run.exit_code == 0, run.stderr
     changes = tree_changes(run.git_state)
@@ -1574,7 +1592,7 @@ def test_the_prompt_offers_the_command_as_normalised_and_whole(sandboxed):
 
 def test_an_and_command_gets_a_rule_per_part_in_the_argv(tmp_path):
     argv = fix_step_argv("p", "m", tmp_path, tools=HOSTED_FIX_TOOLS, runner=HOSTED,
-                         test_command="pytest -q && npm test")
+                         test_command="pytest -q && npm test", max_budget_usd=1.0)
 
     assert argv[argv.index("--allowedTools") + 1].split(",")[-2:] == [
         "Bash(pytest -q *)", "Bash(npm test *)"]
@@ -1626,20 +1644,22 @@ def test_with_no_command_a_rule_can_name_the_hosted_fix_step_gets_no_bash(
                                                 test_command=command))
     with pytest.raises(ValueError, match="Bash cannot be approved"):
         fix_step_argv("p", "m", tmp_path, tools=HOSTED_FIX_TOOLS, runner=HOSTED,
-                      test_command=command)
+                      test_command=command, max_budget_usd=1.0)
     argv = fix_step_argv("p", "m", tmp_path, tools=FIX_TOOLS, runner=HOSTED,
-                         test_command=command)
+                         test_command=command, max_budget_usd=1.0)
     assert argv == pre_e14_argv("p", "m", tmp_path, FIX_TOOLS)
 
 
 def test_the_local_argv_ignores_the_test_command(tmp_path):
     """On the local runner the command changes nothing: no Bash, 3f50a3f's
     argv, and the hosted toolset is still refused by cm-xq9 first."""
-    argv = fix_step_argv("p", "m", tmp_path, tools=FIX_TOOLS, test_command=PYTEST)
+    argv = fix_step_argv("p", "m", tmp_path, tools=FIX_TOOLS, test_command=PYTEST,
+                         max_budget_usd=1.0)
 
     assert argv == pre_e14_argv("p", "m", tmp_path, FIX_TOOLS)
     with pytest.raises(ValueError, match="OS sandbox"):
-        fix_step_argv("p", "m", tmp_path, tools=HOSTED_FIX_TOOLS, test_command=PYTEST)
+        fix_step_argv("p", "m", tmp_path, tools=HOSTED_FIX_TOOLS, test_command=PYTEST,
+                      max_budget_usd=1.0)
 
 
 #: Inherited by the stand-in run in the tests below: the run tokens the
@@ -1686,7 +1706,7 @@ def test_only_the_hosted_fix_step_loses_the_run_tokens(sandboxed, tmp_path, monk
                "hosted-scan": {"tools": SCAN_TOOLS, "runner": HOSTED, "test_command": PYTEST},
                "local-fix": {}}[call]
 
-    run_fix_step(sandboxed, "p", model="m", claude=str(claude), **options)
+    run_fix_step(sandboxed, "p", model="m", claude=str(claude), **options, max_budget_usd=1.0)
 
     logged = json.loads(log.read_text(encoding="utf-8"))
     seen = set(logged["env"])
@@ -1709,7 +1729,8 @@ def test_the_list_is_fixed_names_so_another_secret_reaches_the_agent(
     monkeypatch.setenv("AWS_SESSION_TOKEN", "aws")
     claude, log = fake_claude(tmp_path)
 
-    run_fix_step(sandboxed, "p", model="m", claude=str(claude), **HOSTED_FIX)
+    run_fix_step(sandboxed, "p", model="m", claude=str(claude), **HOSTED_FIX,
+                 max_budget_usd=1.0)
 
     assert {"GH_PAT", "AWS_SESSION_TOKEN"} <= set(
         json.loads(log.read_text(encoding="utf-8"))["env"])
@@ -1747,7 +1768,8 @@ def test_a_command_the_hosted_agent_runs_sees_no_run_token(sandboxed, tmp_path, 
     claude, _ = fake_claude(tmp_path, commands=[
         f'printf "%s|%s" "${{GITHUB_TOKEN-unset}}" "${{ANTHROPIC_API_KEY-unset}}" > {seen}'])
 
-    run = run_fix_step(sandboxed, "p", model="m", claude=str(claude), **HOSTED_FIX)
+    run = run_fix_step(sandboxed, "p", model="m", claude=str(claude), **HOSTED_FIX,
+                       max_budget_usd=1.0)
 
     assert run.exit_code == 0, run.stderr
     assert seen.read_text(encoding="utf-8") == "unset|sk-ant-key"
@@ -1787,7 +1809,8 @@ def test_run_fix_step_leaves_the_edit_in_the_clone_and_reports_its_spend(
     prompt = prompt_for(sandboxed)
 
     run = run_fix_step(sandboxed, prompt, model="m", claude=str(claude),
-                       tools=fix_tools(runner, PYTEST), runner=runner, test_command=PYTEST)
+                       tools=fix_tools(runner, PYTEST), runner=runner, test_command=PYTEST,
+                       max_budget_usd=1.0)
 
     assert run.started and run.exit_code == 0 and not run.timed_out
     assert run.payload()["usage"] == claude_payloads.USAGE

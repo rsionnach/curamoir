@@ -43,7 +43,8 @@ what every scheduled run gets.
   `run_guarded` releases it after the job line is written, on every exit
   path (below, "Released on every exit path").
 - `Budget`: month-to-date spend plus `budget.per_run_ceiling_usd`, the run's
-  estimate, against `budget.monthly_ceiling_usd`. WHY the per-run ceiling and
+  estimate (the gate's is `gate.per_run_ceiling_usd`: PER_RUN_ESTIMATE_KEYS),
+  against `budget.monthly_ceiling_usd`. WHY the per-run ceiling and
   not 0: with no estimate, a ledger at 95% of the ceiling is still under it,
   and the next run could take the month past it. The per-run ceiling is the
   most a run is allowed to cost, so it is the honest worst case.
@@ -378,8 +379,22 @@ def skip_sync(run):
     run.note(sync=SYNC_SKIPPED, sync_reason=SYNC_NOT_BUILT)
 
 
+#: The config key whose value is a job's per-run estimate for the Budget
+#: guard, by job; every job not named uses budget.per_run_ceiling_usd. The
+#: gate has its own ceiling (Rob, 2026-12-01, cm-8ap.29): a gate run is
+#: allowed to spend gate.per_run_ceiling_usd, so that is what it projects.
+PER_RUN_ESTIMATE_KEYS = {"gate": ("gate", "per_run_ceiling_usd")}
+DEFAULT_PER_RUN_ESTIMATE_KEY = ("budget", "per_run_ceiling_usd")
+
+
+def per_run_estimate_usd(config, job):
+    """The Budget guard's per-run estimate for `job` (PER_RUN_ESTIMATE_KEYS)."""
+    section, key = PER_RUN_ESTIMATE_KEYS.get(job, DEFAULT_PER_RUN_ESTIMATE_KEY)
+    return config[section][key]
+
+
 def job_gateway(repo, open_pr_listing, *, lock, now=None, repo_labels=None,
-                opens_prs=True, runner_error=None):
+                opens_prs=True, runner_error=None, job=None):
     """The gateway a job passes before it starts, built from `repo`'s config.
 
     `repo` must be an inspectable root (run_guarded checks it first). Guard
@@ -393,7 +408,8 @@ def job_gateway(repo, open_pr_listing, *, lock, now=None, repo_labels=None,
     gateway never makes one of its own that nobody would release.
     `runner_error`, a config.RunnerDeclarationError, refuses the job after
     the lock in place of everything after it (module docstring, "The
-    runner kind").
+    runner kind"). `job` is the job's name, which picks the Budget guard's
+    per-run estimate (per_run_estimate_usd); None is any job but the gate.
     """
     kill_switch_and_lock = [KillSwitch(repo_labels), lock]
     if runner_error is not None:
@@ -417,7 +433,7 @@ def job_gateway(repo, open_pr_listing, *, lock, now=None, repo_labels=None,
         Budget(
             prices=PriceTable(budget["prices"]),
             monthly_ceiling_usd=budget["monthly_ceiling_usd"],
-            per_run_estimate_usd=budget["per_run_ceiling_usd"],
+            per_run_estimate_usd=per_run_estimate_usd(config, job),
             on_ceiling=budget["on_ceiling"],
             now=now,
         ),
@@ -579,7 +595,8 @@ def run_guarded(repo, job, open_pr_listing, body, *, now=None, repo_labels=None,
                     HoldOnExit(signals):
                 gateway = job_gateway(context.repo, open_pr_listing, now=now,
                                       repo_labels=repo_labels, lock=lock,
-                                      opens_prs=opens_prs, runner_error=runner_error)
+                                      opens_prs=opens_prs, runner_error=runner_error,
+                                      job=job)
                 body_ran = False
 
                 def action():

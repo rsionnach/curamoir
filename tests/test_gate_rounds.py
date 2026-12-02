@@ -90,9 +90,10 @@ LINT = Step("lint", (sys.executable, "-c", "print('lint: clean')"), 60)
 
 
 def round0(repo, base, *, steps=(LINT, SUITE), run=pytest_run, ast_grep=AST_GREP,
-           test_paths=("tests",)):
+           test_paths=("tests",), accepted_skips=()):
     return run_round0(repo, base=base, head=_git(repo, "rev-parse", "HEAD"), steps=steps,
-                      run=run, test_paths=test_paths, ast_grep=ast_grep)
+                      run=run, test_paths=test_paths, ast_grep=ast_grep,
+                      accepted_skips=accepted_skips)
 
 
 def claims(result):
@@ -463,6 +464,126 @@ def test_the_guard_rules_are_the_bundled_tests_actually_run_rules():
 
 
 # --- fix round 1 (correctness review) ------------------------------------------
+
+# --- an accepted skip (R5-R33 as amended 2026-11-30, cm-8ap.29) -------------
+
+def skipped_for(repo, reason):
+    """Commit a change adding a test skipped for `reason`; the base."""
+    base = _git(repo, "rev-parse", "HEAD")
+    commit(repo, {"tests/test_old.py": f"""\
+        import pytest
+
+        def test_old():
+            assert True
+
+        @pytest.mark.skip(reason="skipped before this change")
+        def test_old_skipped():
+            pass
+
+        @pytest.mark.skipif(True, reason={reason!r})
+        def test_added_and_skipped():
+            assert True
+    """}, "a skipped test")
+    return base
+
+
+ACCEPTED = "uv is not installed, so the wheel cannot be built and installed"
+
+
+@needs_ast_grep
+def test_a_skip_for_an_accepted_reason_is_recorded_minor_and_the_round_passes(repo):
+    base = skipped_for(repo, ACCEPTED)
+
+    result = round0(repo, base, accepted_skips=("some other reason", ACCEPTED))
+
+    assert [(f["severity"], f["claim"]) for f in result.findings] == [
+        ("MINOR", f"tests/test_old.py::test_added_and_skipped was skipped for an accepted "
+                  f"reason: {ACCEPTED}")]
+    assert result.findings[0]["lens"] == "provenance" and result.findings[0]["status"] == "open"
+    assert result.passed
+    assert result.round["lenses"]["provenance"]["findings"] == list(result.findings)
+
+
+@needs_ast_grep
+@pytest.mark.parametrize("accepted", [
+    ("another reason entirely",),
+    (ACCEPTED + ".",),          # a near miss: one character more
+    (ACCEPTED[:-1],),           # a prefix of the reason is not the reason
+    (ACCEPTED.upper(),),
+    (),                         # nothing accepted: as before the amendment
+])
+def test_a_skip_for_any_other_reason_stays_critical(repo, accepted):
+    base = skipped_for(repo, ACCEPTED)
+
+    result = round0(repo, base, accepted_skips=accepted)
+
+    assert [(f["severity"], f["claim"]) for f in result.findings] == [
+        ("CRITICAL", "tests/test_old.py::test_added_and_skipped was skipped in the full "
+                     "suite's run, so the change to it was not tested")]
+    assert not result.passed
+
+
+@needs_ast_grep
+def test_an_accepted_reason_covering_only_some_runs_of_a_test_leaves_it_critical(repo):
+    """A parametrised test is one node with a run per param: one param
+    skipped for the accepted reason and the other for another reason is a
+    skip nobody accepted, so the node stays CRITICAL (an acceptance never
+    grows to cover a skip nobody read; cm-8ap.29 provenance #1)."""
+    base = _git(repo, "rev-parse", "HEAD")
+    commit(repo, {"tests/test_old.py": f"""\
+        import pytest
+
+        def test_old():
+            assert True
+
+        @pytest.mark.skip(reason="skipped before this change")
+        def test_old_skipped():
+            pass
+
+        @pytest.mark.parametrize("case", [
+            pytest.param(1, marks=pytest.mark.skipif(True, reason={ACCEPTED!r})),
+            pytest.param(2, marks=pytest.mark.skipif(True, reason="not accepted")),
+        ])
+        def test_partly_accepted(case):
+            assert case
+    """}, "a test skipped for two reasons")
+
+    result = round0(repo, base, accepted_skips=(ACCEPTED,))
+
+    assert [(f["severity"], f["path"], f["claim"]) for f in result.findings] == [
+        ("CRITICAL", "tests/test_old.py", "tests/test_old.py::test_partly_accepted was "
+                     "skipped in the full suite's run, so the change to it was not tested")]
+    assert "not accepted" in result.findings[0]["evidence"]
+    assert not result.passed
+
+
+@needs_ast_grep
+def test_a_whole_module_skipped_for_an_accepted_reason_is_minor_but_its_guard_hit_blocks(repo):
+    base = _git(repo, "rev-parse", "HEAD")
+    commit(repo, {"tests/test_old.py": """\
+        import pytest
+
+        pytest.skip("accepted here", allow_module_level=True)
+
+        def test_old():
+            assert True
+    """}, "skip the module")
+
+    result = round0(repo, base, accepted_skips=("accepted here",))
+
+    assert sorted((f["severity"], f["claim"].split(",")[0]) for f in result.findings) == [
+        ("IMPORTANT", 'no-module-level-skip: pytest.skip("accepted here"'),
+        ("MINOR", "tests/test_old.py was skipped for an accepted reason: accepted here"),
+    ]
+    assert not result.passed
+
+
+@pytest.mark.parametrize("accepted", ["a reason", ("",), (None,)])
+def test_accepted_skips_must_be_non_empty_messages(repo, accepted):
+    base = _git(repo, "rev-parse", "HEAD")
+    with pytest.raises(Round0Error, match="accepted_skips"):
+        round0(repo, base, accepted_skips=accepted)
+
 
 @needs_ast_grep
 def test_a_conditional_module_level_skip_added_to_an_existing_module_blocks(repo):
@@ -839,6 +960,30 @@ def test_excluded_test_paths_and_the_whole_repository(repo):
                        test_excludes=("tests/fixtures",), ast_grep=AST_GREP)
     assert [f["claim"].split(":")[0] for f in whole.findings
             if f["path"] == "other/test_elsewhere.py"] == ["no-early-return-in-test"]
+
+
+@pytest.mark.parametrize("excludes, paths, message", [
+    ((".",), ("tests",), r"covers the whole of test path 'tests'"),
+    (("tests",), ("tests",), r"covers the whole of test path"),
+    (("tests/",), ("tests/unit",), r"covers the whole of test path"),
+    (("tests",), ("tests/unit", "other"), r"covers the whole of test path 'tests/unit'"),
+    ((".",), (".",), r"covers the whole of test path '\.'"),
+    (("tests/**/fixtures",), ("tests",), r"'tests/\*\*/fixtures'.*globs are not matched"),
+    (("tests/fix?ures",), ("tests",), r"globs are not matched"),
+    (("tests/[ab]",), ("tests",), r"globs are not matched"),
+])
+def test_an_exclude_that_blinds_round_0_is_refused(repo, excludes, paths, message):
+    base = _git(repo, "rev-parse", "HEAD")
+
+    with pytest.raises(Round0Error, match=message):
+        run_round0(repo, base=base, head=base, steps=(LINT, SUITE), run=pytest_run,
+                   test_paths=paths, test_excludes=excludes, ast_grep=AST_GREP)
+
+
+def test_an_exclude_beside_or_below_a_test_path_is_not_refused():
+    for paths, excludes in ((("tests",), ("tests/fixtures",)), (("tests",), ("tests_other",)),
+                            ((".",), ("tests/fixtures",)), (("tests/unit",), ("tests/unit_extra",))):
+        rounds._check_test_excludes(excludes, rounds._check_test_paths(paths, "test_paths"))
 
 
 @needs_ast_grep

@@ -76,7 +76,7 @@ def test_month_to_date_spend_is_shown_against_the_ceiling(tmp_path):
     status = collect_status(repo)
 
     assert status["spend"]["month_to_date_usd"] == 3.00
-    assert status["spend"]["ceiling_usd"] == 15
+    assert status["spend"]["ceiling_usd"] == 40  # the default since Rob, 2026-12-01
 
 
 def test_handoff_age_is_reported_in_days(tmp_path):

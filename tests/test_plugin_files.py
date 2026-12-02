@@ -21,9 +21,7 @@ from pathlib import Path
 import pytest
 
 from curamoir import doctor, fix_step, plugin_files, scaffold, sweep
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
+from tests.repo_root import REPO_ROOT
 
 # --- the checkout: unchanged ------------------------------------------------------------
 
@@ -33,6 +31,7 @@ def test_from_the_checkout_the_root_is_the_checkout():
     assert plugin_files.HOOKS_JSON == REPO_ROOT / "hooks" / "hooks.json"
     assert plugin_files.TEMPLATES == REPO_ROOT / "templates"
     assert plugin_files.PYTHON_EXAMPLES == REPO_ROOT / "examples" / "python"
+    assert plugin_files.LENSES == REPO_ROOT / "lenses"
     assert plugin_files.SCRIPTS == REPO_ROOT / "scripts"
 
 

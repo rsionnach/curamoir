@@ -202,13 +202,59 @@ def test_the_configured_per_run_ceiling_is_the_projected_cost_of_this_run(
     assert result.outcome == this_run(ledger)["outcome"] == outcome
 
 
+@pytest.mark.parametrize(("job", "gate_ceiling", "sweep_ceiling", "calls"), [
+    ("gate", 0.99, 1.01, 1),
+    ("gate", 1.01, 0.99, 0),
+    ("sweep", 1.01, 0.99, 1),
+    ("sweep", 0.99, 1.01, 0),
+])
+def test_the_gate_projects_its_own_per_run_ceiling_and_every_other_job_the_budgets(
+        harness, job, gate_ceiling, sweep_ceiling, calls):
+    """Rob, 2026-12-01 (cm-8ap.29): the gate's Budget guard takes
+    gate.per_run_ceiling_usd as its estimate, the sweep keeps
+    budget.per_run_ceiling_usd. $14 spent leaves $1 under the default $15
+    ceiling, so each job's own key alone decides it, a cent either side."""
+    harness.write(".curamoir/curamoir.yaml",
+                  f"version: 1\nbudget:\n  per_run_ceiling_usd: {sweep_ceiling}\n"
+                  f"gate:\n  per_run_ceiling_usd: {gate_ceiling}\n")
+    seed_spend(harness.ledger(), CEILING - 1.00)
+    body = Spy()
+
+    result = run_guarded(harness.repo, job, listing(), body, now=october,
+                         opens_prs=job == "sweep")
+
+    assert body.calls == calls
+    assert (result.outcome, this_run(harness.ledger())["job"]) == (
+        "success" if calls else "refused", job)
+    if not calls:
+        assert result.reason is Reason.BUDGET
+
+
+def test_the_default_gate_estimate_is_its_15_dollar_ceiling(harness):
+    """Defaults (Rob, 2026-12-01): $25.01 spent plus the gate's $15 passes the
+    $40 monthly ceiling, so the gate is refused where the sweep ($5) runs."""
+    assert CEILING == 40
+    seed_spend(harness.ledger(), 25.01)
+
+    gate_body, sweep_body = Spy(), Spy()
+    gated = run_guarded(harness.repo, "gate", None, gate_body, now=october, opens_prs=False)
+    gate_line = this_run(harness.ledger())
+    swept = run_guarded(harness.repo, "sweep", listing(), sweep_body, now=october)
+
+    assert (gate_body.calls, gated.reason) == (0, Reason.BUDGET)
+    assert gate_line["job"] == "gate"
+    assert "plus an estimated $15.00 for this run" in gate_line["message"]
+    assert sweep_body.calls == 1 and swept.outcome == "success"
+
+
 def test_the_configured_prices_are_the_ones_spend_is_computed_from(harness):
-    """Tokens worth $7 at the default price are $14 at a configured double
-    price: $14 plus the $2 estimate breaches the default $15 ceiling."""
+    """Tokens worth $18 at the default price are $36 at a configured double
+    price: $36 plus the $5 estimate breaches the default $40 ceiling, where
+    $18 plus $5 would not."""
     harness.write(".curamoir/curamoir.yaml", (
         "version: 1\nbudget:\n  prices:\n"
         f"    {CHEAP}: {{input: 2.00, output: {2 * OUTPUT_PRICE:.2f}}}\n"))
-    seed_spend(harness.ledger(), 7.00)
+    seed_spend(harness.ledger(), 18.00)
 
     result, body, ledger = sweep(harness, listing())
 

@@ -253,7 +253,7 @@ def test_a_tier1_fix_is_tagged_in_the_ledger_and_the_pr_and_counted(tmp_path):
                                   tier1=plan.will_scan)
         decision.apply_to(sandbox)
         scan = run_tier1_scan(sandbox, plan, decision.held_paths, ledger.entries(),
-                              claude=scan_claude)
+                              claude=scan_claude, max_budget_usd=1.0)
         assert scan.status == SCANNED and scan.refused == ()
         assert [(f.id, f.path, f.span) for f in scan.findings] == [
             ("t1-01", BILLING, (37, 37)), ("t1-02", HANDLERS, (31, 31))]
@@ -262,7 +262,7 @@ def test_a_tier1_fix_is_tagged_in_the_ledger_and_the_pr_and_counted(tmp_path):
         remedies = apply_file_remedies(sandbox)
         prompt = fix_prompt(remedies.for_agent(sandbox.work_list), base_principles(sandbox))
         assert "t1-01" in prompt and "tier-1 finding" in prompt
-        fix_run = run_fix_step(sandbox, prompt, claude=fix_claude)
+        fix_run = run_fix_step(sandbox, prompt, claude=fix_claude, max_budget_usd=1.0)
         verdict = verify_fix(sandbox, git_state=fix_run.git_state)
         assert verdict.ok, verdict.render()
         gate = run_test_gate(sandbox, verdict,
@@ -311,7 +311,8 @@ def test_with_tier1_off_the_sweep_runs_on_the_lint_alone(tmp_path):
         plan = plan_scan(sandbox, ledger.entries())
         assert plan.status == OFF and not plan.will_scan
         with pytest.raises(ValueError):
-            run_tier1_scan(sandbox, plan, (), ledger.entries(), claude="/nonexistent")
+            run_tier1_scan(sandbox, plan, (), ledger.entries(), claude="/nonexistent",
+                           max_budget_usd=1.0)
         decision = decide_under_default_prefix(work, sandbox.base, ledger.entries(), lambda: [],
                                   tier1=plan.will_scan)
         decision.apply_to(sandbox)
@@ -320,7 +321,7 @@ def test_with_tier1_off_the_sweep_runs_on_the_lint_alone(tmp_path):
         assert agent_work.tier1 == () and work_list_document(agent_work)["tier1"] == []
         prompt = fix_prompt(agent_work, base_principles(sandbox))
         assert "tier-1" not in prompt
-        fix_run = run_fix_step(sandbox, prompt, claude=fix_claude)
+        fix_run = run_fix_step(sandbox, prompt, claude=fix_claude, max_budget_usd=1.0)
         verdict = verify_fix(sandbox, git_state=fix_run.git_state)
         assert verdict.ok, verdict.render()
         gate = run_test_gate(sandbox, verdict)
@@ -401,7 +402,7 @@ def test_a_clean_base_scanned_once_is_no_work_and_not_scanned_again(tmp_path):
         assert decision.kind == WORK
         decision.apply_to(sandbox)
         scan = run_tier1_scan(sandbox, plan, decision.held_paths, ledger.entries(),
-                              claude=claude)
+                              claude=claude, max_budget_usd=1.0)
         assert scan.status == SCANNED and scan.findings == ()
         sandbox.work_list = with_findings(sandbox.work_list, scan)
         final = decision.after_tier1(sandbox.work_list, scan)
@@ -441,7 +442,7 @@ def test_a_failed_scan_with_no_lint_work_is_a_failure_never_no_work(tmp_path):
                                   tier1=plan.will_scan)
         decision.apply_to(sandbox)
         scan = run_tier1_scan(sandbox, plan, decision.held_paths, ledger.entries(),
-                              claude=claude)
+                              claude=claude, max_budget_usd=1.0)
         assert scan.status == FAILED
         sandbox.work_list = with_findings(sandbox.work_list, scan)
         final = decision.after_tier1(sandbox.work_list, scan)
@@ -498,7 +499,7 @@ def test_a_scan_whose_sweep_failed_without_a_pr_is_scanned_again(tmp_path):
                                   tier1=plan.will_scan)
         decision.apply_to(sandbox)
         scan = run_tier1_scan(sandbox, plan, decision.held_paths, ledger.entries(),
-                              claude=claude)
+                              claude=claude, max_budget_usd=1.0)
         assert len(scan.findings) == 1
         with JobRun(ledger, "sweep") as run:
             run.failed("the test gate abandoned every fix", **decision.ledger_fields(),
@@ -528,7 +529,8 @@ def test_scan_attempts_per_base_are_capped(tmp_path):
             decision = decide_under_default_prefix(work, sandbox.base, ledger.entries(), lambda: [],
                                       tier1=True)
             decision.apply_to(sandbox)
-            scan = run_tier1_scan(sandbox, plan, (), ledger.entries(), claude=claude)
+            scan = run_tier1_scan(sandbox, plan, (), ledger.entries(), claude=claude,
+                                  max_budget_usd=1.0)
             final = decision.after_tier1(with_findings(sandbox.work_list, scan), scan)
             with JobRun(ledger, "sweep") as run:
                 final.record(run, found_delta(None, found_set(work, sandbox.base)),
@@ -538,7 +540,8 @@ def test_scan_attempts_per_base_are_capped(tmp_path):
         plan = plan_scan(sandbox, ledger.entries())
         assert plan.status == ATTEMPTS_EXHAUSTED and not plan.will_scan
         with pytest.raises(ValueError):
-            run_tier1_scan(sandbox, plan, (), ledger.entries(), claude="/nonexistent")
+            run_tier1_scan(sandbox, plan, (), ledger.entries(), claude="/nonexistent",
+                           max_budget_usd=1.0)
         decision = decide_under_default_prefix(work, sandbox.base, ledger.entries(), lambda: [],
                                   tier1=plan.will_scan)
         assert decision.kind == NO_WORK
@@ -564,7 +567,7 @@ def scanned_then(tmp_path, repo, ledger, record, *, cap=None, reply=None, name="
         decision = decide_under_default_prefix(work, sandbox.base, ledger.entries(), lambda: [], tier1=True)
         decision.apply_to(sandbox)
         scan = run_tier1_scan(sandbox, plan, decision.held_paths, ledger.entries(), cap=cap,
-                              claude=claude)
+                              claude=claude, max_budget_usd=1.0)
         with JobRun(ledger, "sweep") as run:
             record(run, scan, decision, work, sandbox)
     return scan
@@ -673,7 +676,7 @@ def test_a_scan_that_changes_the_sandbox_is_refused(tmp_path):
         lint_sandbox(sandbox)
         plan = plan_scan(sandbox, [])
         with pytest.raises(ScopeCheckError, match="reads only") as raised:
-            run_tier1_scan(sandbox, plan, (), [], claude=claude)
+            run_tier1_scan(sandbox, plan, (), [], claude=claude, max_budget_usd=1.0)
     assert raised.value.cost_usd == 0.02
     fields = raised.value.ledger_fields()["tier1"]
     assert fields["status"] == SANDBOX_CHANGED and fields["cost_usd"] == 0.02
@@ -696,7 +699,8 @@ def test_a_git_failure_checking_the_sandbox_after_the_call_is_refused_with_its_c
         lint_sandbox(sandbox)
         monkeypatch.setattr(tier1, "tree_changes", times_out)
         with pytest.raises(tier1.ScanRefused, match="could not be checked") as raised:
-            run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude)
+            run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude,
+                           max_budget_usd=1.0)
     scan = raised.value.scan
     assert scan.status == SANDBOX_CHANGED and scan.called
     assert scan.cost_usd == 0.02 and scan.usage == claude_payloads.USAGE
@@ -713,7 +717,8 @@ def test_a_git_failure_checking_the_reply_is_a_failed_scan_with_its_cost(tmp_pat
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         lint_sandbox(sandbox)
         monkeypatch.setattr(tier1, "_base_text", times_out)
-        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude)
+        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude,
+                              max_budget_usd=1.0)
     assert scan.status == FAILED and scan.findings == () and scan.called
     assert "could not be checked against the base" in scan.reason
     assert scan.cost_usd == 0.02 and scan.usage == claude_payloads.USAGE
@@ -734,7 +739,8 @@ def test_a_cost_that_is_not_a_finite_number_is_taken_as_none(tmp_path, cost):
                                     encoding="utf-8")
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         lint_sandbox(sandbox)
-        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude)
+        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude,
+                              max_budget_usd=1.0)
     assert scan.status == SCANNED and scan.cost_usd is None
     json.loads(json.dumps(scan.ledger_fields(), allow_nan=False))
 
@@ -744,7 +750,7 @@ def test_a_scan_whose_claude_cannot_start_is_failed_but_not_called(tmp_path):
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         lint_sandbox(sandbox)
         scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [],
-                              claude=str(tmp_path / "no-such-claude"))
+                              claude=str(tmp_path / "no-such-claude"), max_budget_usd=1.0)
     assert scan.status == FAILED and not scan.started and not scan.called
     assert scan.reason.startswith("the tier-1 scan could not start")
     # Still an attempt: a claude that never starts is not retried forever.
@@ -763,7 +769,8 @@ def test_a_scan_whose_reply_cannot_be_used_failed_and_found_nothing(tmp_path, re
     claude, _ = fake_claude(tmp_path, "scan", result, exit_code=exit_code)
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         lint_sandbox(sandbox)
-        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude)
+        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude,
+                              max_budget_usd=1.0)
     assert scan.status == FAILED and scan.findings == () and not scan.scanned
     assert scan.reason and scan.ledger_fields()["tier1"]["reason"] == scan.reason
 
@@ -779,9 +786,38 @@ def test_a_scan_the_cli_reports_as_an_error_failed(tmp_path, payload):
     claude, _ = fake_claude(tmp_path, "scan", None, payload=payload)
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         lint_sandbox(sandbox)
-        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude)
+        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude,
+                              max_budget_usd=1.0)
     assert scan.status == FAILED and scan.findings == ()
     assert scan.cost_usd == 0.02
+
+
+@pytest.mark.parametrize("payload, exit_code, why", [
+    (claude_payloads.real_max_budget(cost=1.1), 1, "reached its budget cap"),
+    (claude_payloads.real_max_turns(cost=1.1), 1, "reached its turn limit"),
+    ({**claude_payloads.real_max_turns(cost=1.1), "is_error": False}, 0,
+     "reached its turn limit"),
+], ids=["budget", "turns", "turns-not-flagged-as-error"])
+def test_a_scan_stopped_by_its_own_limit_says_which(tmp_path, payload, exit_code, why):
+    """cm-8ap.29: a scan its `--max-budget-usd` or `--max-turns` stopped is
+    FAILED with that named (fix_step.FixStepRun.stop_reason), its cost
+    kept, rather than "exited 0".
+
+    The real stops exit 1, as the CLI exits on a budget stop (the probe of
+    2026-12-01). The "turns-not-flagged-as-error" case is invented: a stop
+    with `is_error` false at exit 0, so neither the exit code nor
+    `is_error` fails the scan and the stop alone decides (tier1's
+    `or stopped`)."""
+    repo = tier1_repo(tmp_path)
+    claude, log = fake_claude(tmp_path, "scan", None, payload=payload, exit_code=exit_code)
+    with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
+        lint_sandbox(sandbox)
+        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude,
+                              max_budget_usd=0.75)
+    assert scan.status == FAILED and scan.findings == ()
+    assert scan.reason == f"the tier-1 scan {why}" and scan.cost_usd == 1.1
+    argv = json.loads(log.read_text())["argv"]
+    assert argv[argv.index("--max-budget-usd") + 1] == "0.7500"
 
 
 def test_a_scan_with_no_payload_failed_with_no_usage_or_cost(tmp_path):
@@ -801,7 +837,8 @@ def test_a_scan_with_no_payload_failed_with_no_usage_or_cost(tmp_path):
         encoding="utf-8")
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         lint_sandbox(sandbox)
-        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude)
+        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude,
+                              max_budget_usd=1.0)
     assert scan.status == FAILED and scan.status in tier1._CALLED
     assert scan.usage is None and scan.cost_usd is None
 
@@ -824,7 +861,7 @@ def test_a_scan_that_hangs_is_stopped_at_the_timeout_and_failed(tmp_path):
         with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
             lint_sandbox(sandbox)
             scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], timeout=1,
-                                  claude=claude)
+                                  claude=claude, max_budget_usd=1.0)
         assert scan.status == FAILED and scan.findings == ()
         assert scan.reason == "the tier-1 scan timed out"
         assert scan.usage is None and scan.cost_usd is None
@@ -844,12 +881,13 @@ def test_the_payloads_usage_is_kept_on_the_scan(tmp_path):
                             payload=claude_payloads.success(findings_reply(), usage=usage))
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         lint_sandbox(sandbox)
-        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude)
+        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude,
+                              max_budget_usd=1.0)
     assert scan.status == SCANNED and scan.usage == usage
 
 
 def test_the_scan_command_line_cannot_edit(tmp_path):
-    argv = fix_step_argv("p", "m", tmp_path, tools=SCAN_TOOLS)
+    argv = fix_step_argv("p", "m", tmp_path, tools=SCAN_TOOLS, max_budget_usd=1.0)
     assert argv[argv.index("--tools") + 1] == "Read,Grep,Glob"
     allowed = argv[argv.index("--allowedTools") + 1]
     assert allowed.startswith("Read(") and "Edit" not in allowed
@@ -862,7 +900,7 @@ def test_the_scan_is_given_the_lint_paths_and_skips_held_files(tmp_path):
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         lint_sandbox(sandbox)
         scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (HANDLERS,), [], cap=3,
-                              claude=claude)
+                              claude=claude, max_budget_usd=1.0)
     assert scan.status == SCANNED and scan.findings == ()
     assert scan.candidates[:2] == (BILLING, VARIANT)
     assert len(scan.candidates) == 3 and HANDLERS not in scan.candidates
@@ -883,7 +921,7 @@ def test_the_scan_takes_the_runner_and_its_argv_is_the_same_on_both_kinds(tmp_pa
         with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
             lint_sandbox(sandbox)
             scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], claude=claude,
-                                  runner=runner)
+                                  runner=runner, max_budget_usd=1.0)
             path = str(sandbox.path)
         assert scan.status == SCANNED
         # Each sandbox has its own path; the rules name it.
@@ -1075,7 +1113,8 @@ def test_the_lint_paths_are_capped_too_and_a_cap_of_zero_scans_nothing(tmp_path)
     claude, log = fake_claude(tmp_path, "scan", findings_reply())
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         lint_sandbox(sandbox)
-        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], cap=0, claude=claude)
+        scan = run_tier1_scan(sandbox, plan_scan(sandbox, []), (), [], cap=0, claude=claude,
+                              max_budget_usd=1.0)
     assert scan.status == NO_CANDIDATES and not log.exists()
 
 
@@ -1091,7 +1130,7 @@ def test_files_changed_since_the_previous_scan_come_first(tmp_path):
     with prepare_sandbox(repo, "HEAD", parent=tmp_path) as sandbox:
         lint_sandbox(sandbox)
         scan = run_tier1_scan(sandbox, plan_scan(sandbox, entries), (), entries, cap=4,
-                              claude=claude)
+                              claude=claude, max_budget_usd=1.0)
     assert scan.candidates == (BILLING, HANDLERS, VARIANT, "src/sample/zzz.py")
 
 

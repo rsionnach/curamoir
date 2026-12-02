@@ -210,7 +210,7 @@ def test_the_options_belong_to_the_mutations_job_alone(repo, capsys):
 
 def test_the_jobs_say_whether_they_run_uninitialised():
     assert {name: job.runs_uninitialised for name, job in runner.JOBS.items()} == \
-        {"brief": False, "sweep": False, "mutations": True}
+        {"brief": False, "sweep": False, "mutations": True, "gate": False}
 
 
 # --- the bridge's helper (.claude/hooks/r5-mutations.py) ---------------------------

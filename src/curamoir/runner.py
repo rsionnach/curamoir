@@ -103,6 +103,8 @@ from typing import Any, Optional
 from curamoir import github, publish
 from curamoir.brief import gh_pr_states, write_brief
 from curamoir.config import RunnerDeclarationError, resolve_github_api, resolve_runner
+from curamoir.gate_job import fallback_line as gate_fallback_line
+from curamoir.gate_job import run_gate_job
 from curamoir.git_guard import GitGuardError, git
 from curamoir.guards.reasons import Reason
 from curamoir.job_guard import UNUSABLE_ROOT, run_guarded
@@ -156,11 +158,18 @@ class Job:
     runs_uninitialised: bool
     open_pr_listing_for: Optional[Callable[[Path], Callable[[], Any]]] = None
     #: The command-line options the job takes (`run --base`, say), passed to
-    #: `body` as keywords; any other option given to it is a usage error.
+    #: `body` as keywords, every one required; any other option given to it
+    #: is a usage error, unless it is one of `optional_options`, which the
+    #: job may be given (`run gate --branch`) and is passed only when given.
     options: tuple = ()
+    optional_options: tuple = ()
     #: Whether the job's stdout is machine-readable lines (`mutations`): the
     #: run's sentence then goes to stderr.
     lines_on_stdout: bool = False
+    #: For a job that promises one stdout line for every outcome (`gate`):
+    #: `fallback_line(state, sentence)` gives that line when the body never
+    #: ran, `state` REFUSED, or FAILED for an exit-1 outcome (run_job).
+    fallback_line: Optional[Callable[[str, str], str]] = None
 
 
 @dataclass(frozen=True)
@@ -217,6 +226,10 @@ JOBS = {
                  open_pr_listing_for=_gh_open_prs),
     "mutations": Job(body=run_mutations_job, opens_prs=False, runs_uninitialised=True,
                      options=MUTATION_OPTIONS, lines_on_stdout=True),
+    # cm-8ap.29: the R5 gate's thin slice, in shadow (gate_job's docstring).
+    "gate": Job(body=run_gate_job, opens_prs=False, runs_uninitialised=False,
+                options=("bead", "base", "head"), optional_options=("branch", "brief"),
+                lines_on_stdout=True, fallback_line=gate_fallback_line),
 }
 
 #: E10-R1's other jobs, with the bead that builds each; cm-x5a.1 registers
@@ -247,15 +260,32 @@ def run_job(repo, name, *, open_pr_listing=None, repo_labels=None, now=None,
     same mapping decides the run's gh calls (module docstring, "Which gh
     calls").
     `options` are the job's command-line options (`Job.options`), every
-    one required and no other allowed; `emit` and `notice` write one line
-    to stdout and to stderr, for a job whose stdout is lines
-    (`Job.lines_on_stdout`).
+    one required, and of the rest only `Job.optional_options`; `emit`
+    and `notice` write one line to stdout and to stderr, for a job whose
+    stdout is lines (`Job.lines_on_stdout`).
+    When the job's body never ran (an option error, an unusable root, a
+    guard's refusal, a crash before it), a job with a `Job.fallback_line`
+    still gets its one stdout line, written here from the run's sentence.
     """
     job = JOBS.get(name)
     if job is None:
         return RunReport(EXIT_NOT_A_JOB, _not_a_job(name))
+    ran = []
+    report = _run_job(repo, name, job, ran, open_pr_listing=open_pr_listing,
+                      repo_labels=repo_labels, now=now, environ=environ, options=options,
+                      emit=emit, notice=notice)
+    if job.fallback_line is not None and not ran:
+        state = "FAILED" if report.exit_code == EXIT_FAILURE else "REFUSED"
+        (emit or (lambda text: None))(job.fallback_line(state, report.sentence))
+    return report
+
+
+def _run_job(repo, name, job, ran, *, open_pr_listing, repo_labels, now, environ, options,
+             emit, notice):
+    """run_job's work once the job is known; `ran` gets an entry when the
+    job's body is called."""
     options = {key: value for key, value in (options or {}).items() if value is not None}
-    unknown = sorted(set(options) - set(job.options))
+    unknown = sorted(set(options) - set(job.options) - set(job.optional_options))
     missing = [key for key in job.options if key not in options]
     if unknown or missing:
         wrong = (f"takes no --{', --'.join(unknown)}" if unknown
@@ -289,7 +319,7 @@ def run_job(repo, name, *, open_pr_listing=None, repo_labels=None, now=None,
     try:
         result = run_guarded(
             root, name, open_pr_listing,
-            lambda run: job.body(root, run, **keywords),
+            lambda run: (ran.append(True), job.body(root, run, **keywords))[1],
             now=now, repo_labels=repo_labels, opens_prs=job.opens_prs,
             environ=environ, github_api=github_api,
         )

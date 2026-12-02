@@ -420,8 +420,8 @@ run_fix_step contract"; in short:
 
 - **In.** The clone (a `git_guard.Sandbox`, never a checkout); the prompt,
   which carries the work list; the model; the tools; the timeout;
-  `max_turns`; `before_call`; the runner kind; and `test_command`, the
-  base's.
+  `max_turns`; `max_budget_usd`, the call's hard spend cap, required;
+  `before_call`; the runner kind; and `test_command`, the base's.
 - **Must.** Snapshot `git_state` (`git_guard.snapshot_git_state`) before the
   agent starts; call `before_call` right before the process that may spend
   starts (the ledger notes the call as unrecorded there, so a run killed
@@ -476,6 +476,15 @@ CLI's runner must meet the same requirements by its own means:
   it gets `HOSTED_TEST_ENVIRONMENT` (no bytecode, no pytest cache,
   `CI=true`) and uv's project environment outside the clone with
   `uv.lock` frozen.
+- **A hard spend cap on every call.** Today: `--max-budget-usd` with the
+  caller's `max_budget_usd`, and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` set to
+  `budget.OUTPUT_CAP_TOKENS` in the call's environment. The cap is checked
+  after each turn, so the caller sets it a turn's headroom
+  (`budget.turn_headroom`) below what remains of its ceiling, which holds
+  only while each reply is bounded. A call the cap stopped exits 1 with
+  `subtype` `error_max_budget_usd` and `terminal_reason` `budget_exhausted`
+  (a probe, 2026-12-01). A CLI with no per-call spend limit
+  cannot be held to the ceiling while a call runs.
 - **The prompt passes as it is.** Today: `fix_prompt` builds it for the
   runner kind. It is not the fence: `fix_scope` checks the result as if
   the prompt had said nothing.
@@ -496,8 +505,9 @@ JSON object in the shape of `claude -p --output-format json`'s result:
 | `usage.cache_creation_input_tokens`, `usage.cache_read_input_tokens` | when the provider caches | the ledger |
 | `usage.cache_creation.ephemeral_5m_input_tokens`, `ephemeral_1h_input_tokens` | optional | the ledger; unsplit writes are priced at the 1-hour rate |
 | `total_cost_usd` | expected | the ledger, for the record (not the ceiling) |
-| `is_error` | on an error, a real boolean `true` | the sweep and the scan (the scan ignores `subtype`) |
-| `subtype` | on an error, starting `error` (`error_max_turns`) | the sweep |
+| `is_error` | on an error, a real boolean `true` | the sweep and the scan |
+| `subtype` | on an error, starting `error` (`error_max_turns`, `error_max_budget_usd`) | the sweep; the scan and the gate to name a stop at the call's own limit |
+| `terminal_reason` | optional (`max_turns`, `budget_exhausted`) | the sweep, the scan and the gate, to name a stop at the call's own limit |
 | `result` | yes, for the scan | the scan (its findings), the fix step (its replies) |
 
 A call that started and printed no usable `usage` is recorded as

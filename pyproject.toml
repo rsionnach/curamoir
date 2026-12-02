@@ -53,6 +53,7 @@ exclude = ["src/curamoir/launcher.sh"]
 "hooks/hooks.json" = "curamoir/_plugin/hooks/hooks.json"
 "templates" = "curamoir/_plugin/templates"
 "examples/python" = "curamoir/_plugin/examples/python"
+"lenses" = "curamoir/_plugin/lenses"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

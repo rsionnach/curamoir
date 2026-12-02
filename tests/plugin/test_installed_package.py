@@ -42,8 +42,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
-ROOT = Path(__file__).resolve().parents[2]
+from tests.repo_root import REPO_ROOT as ROOT
 
 #: What building and installing the wheel needs from the uv cache, written
 #: here rather than read from pyproject.toml: the build backend
@@ -113,16 +112,18 @@ def test_a_uv_that_cannot_make_the_probe_goes_the_same_way(tmp_path, monkeypatch
     _fails_naming_require(lambda: _skip_unless_cached(step, tmp_path), "uv said why")
 
 
-@pytest.mark.parametrize("required", [False, True], ids=["not-required", "required"])
-def test_the_fixture_reports_a_missing_uv_through_unavailable(monkeypatch, required):
+def test_the_fixture_skips_on_a_missing_uv_through_unavailable(monkeypatch):
     """The fixture's own lookup (_uv), not only _unavailable: no uv on PATH
-    skips, or fails naming REQUIRE where it is set."""
+    skips where REQUIRE is not set."""
     monkeypatch.setattr(shutil, "which", lambda name: None)
     monkeypatch.delenv(REQUIRE, raising=False)
-    if not required:
-        with pytest.raises(pytest.skip.Exception, match="uv is not installed"):
-            _uv()
-        return
+    with pytest.raises(pytest.skip.Exception, match="uv is not installed"):
+        _uv()
+
+
+def test_the_fixture_fails_on_a_missing_uv_where_required(monkeypatch):
+    """The same lookup fails, naming REQUIRE, where it is set."""
+    monkeypatch.setattr(shutil, "which", lambda name: None)
     monkeypatch.setenv(REQUIRE, "1")
     _fails_naming_require(_uv, "uv is not installed")
 
@@ -225,6 +226,7 @@ def test_curamoir_is_imported_from_the_venv_and_reads_its_packaged_files(install
         " 'root': str(p.ROOT), 'hooks': p.HOOKS_JSON.is_file(),"
         " 'templates': sorted(x.name for x in p.TEMPLATES.iterdir()),"
         " 'examples': sorted(x.name for x in p.PYTHON_EXAMPLES.iterdir()),"
+        " 'lenses': {x.name: x.read_bytes().hex() for x in p.LENSES.iterdir()},"
         " 'lint': str(s.LINT), 'plugin_root': str(f.PLUGIN_ROOT)}))"))
 
     assert Path(seen["file"]).resolve().is_relative_to(venv)
@@ -235,6 +237,9 @@ def test_curamoir_is_imported_from_the_venv_and_reads_its_packaged_files(install
     assert seen["templates"] == sorted(p.name for p in (ROOT / "templates").iterdir())
     # The test guard rules round 0 runs (cm-8ap.15) are in the wheel.
     assert seen["examples"] == sorted(p.name for p in (ROOT / "examples" / "python").iterdir())
+    # The round-1 lens files (cm-8ap.29) are in the wheel, byte for byte.
+    assert seen["lenses"] == {p.name: p.read_bytes().hex() for p in (ROOT / "lenses").iterdir()}
+    assert len(seen["lenses"]) == 4
     assert Path(seen["lint"]).resolve() == (bin_directory / "curamoir-lint").resolve()
 
 

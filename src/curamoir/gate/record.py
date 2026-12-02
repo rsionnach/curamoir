@@ -63,6 +63,12 @@ from curamoir.git_guard import GitGuardError, git
 RECORD_DIR = (".curamoir", "state", "r5")
 RECORD_NAME = "record.json"
 LOCK_NAME = "record.lock"
+#: Names under RECORD_DIR that are not a bead's: ``runs`` is where
+#: mutations_job keeps its run records (mutations_job.RECORD_DIR), so a bead
+#: of that name would share, and be told to remove, that directory. Written
+#: here, not imported, so this data module depends on no job; a test holds
+#: it equal to mutations_job.RECORD_DIR.
+RESERVED = {"runs": "mutations_job's run records"}
 
 KINDS = ("preflight", "review", "fix", "verify")
 STATES = ("CLEAN", "ESCALATED", "PREFLIGHT_FAILED", "BUDGET")
@@ -98,10 +104,14 @@ class RecordError(ValueError):
 
 def record_path(repo, bead: str) -> Path:
     """``<repo>/.curamoir/state/r5/<bead>/record.json``. ``bead`` is one path
-    component: letters, digits, ``.``, ``_`` and ``-``, and not ``.`` or
-    ``..``."""
+    component: letters, digits, ``.``, ``_`` and ``-``, and not ``.``,
+    ``..`` or a RESERVED name (``runs``, which another job's records use)."""
     if not (isinstance(bead, str) and _BEAD.fullmatch(bead) and bead not in (".", "..")):
         raise RecordError(f"bead id {bead!r} cannot name a record directory")
+    if bead in RESERVED:
+        directory = "/".join((*RECORD_DIR, bead))
+        raise RecordError(f"bead id {bead!r} cannot name a record directory: {directory}/ "
+                          f"holds {RESERVED[bead]}")
     return Path(repo).joinpath(*RECORD_DIR, bead, RECORD_NAME)
 
 

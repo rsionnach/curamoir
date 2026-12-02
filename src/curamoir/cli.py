@@ -69,11 +69,17 @@ def main(argv=None):
     # naming the bead that builds it, which a usage error cannot say.
     run.add_argument("job", help="the job to run (curamoir.runner.JOBS)")
     run.add_argument("--repo", default=".", help="repository root (default: cwd)")
-    # The mutations job's options (cm-8ap.19, E5-R23); a job that does not
-    # declare one refuses it (runner.Job.options).
-    run.add_argument("--base", help="mutations: the change's base commit")
-    run.add_argument("--head", help="mutations: the change's head commit, mutated in worktrees")
-    run.add_argument("--brief", help="mutations: the brief holding the r5-mutations block")
+    # The mutations and gate jobs' options (cm-8ap.19, cm-8ap.29, E5-R23); a
+    # job that does not declare one refuses it (runner.Job.options).
+    run.add_argument("--base", help="mutations, gate: the change's base commit")
+    run.add_argument("--head", help="mutations: the change's head commit, mutated in "
+                                    "worktrees; gate: the head commit reviewed")
+    run.add_argument("--brief", help="mutations: the brief holding the r5-mutations block; "
+                                     "gate (optional): the bead's brief, given to the "
+                                     "reviewers")
+    run.add_argument("--bead", help="gate: the bead the record is kept under")
+    run.add_argument("--branch", help="gate (optional): the branch the record names "
+                                      "(default: the checkout's current branch)")
 
     state = subcommands.add_parser(
         "state", help="the hosted runner's ledger on its state branch")
@@ -142,13 +148,14 @@ def _run(arguments):
     if arguments.command == "run":
         ran = run_job(arguments.repo, arguments.job,
                       options={"base": arguments.base, "head": arguments.head,
-                               "brief": arguments.brief},
+                               "brief": arguments.brief, "bead": arguments.bead,
+                               "branch": arguments.branch},
                       emit=lambda text: _write_utf8(text + "\n"),
                       notice=lambda text: _write_utf8(text + "\n", stream=sys.stderr))
         # As UTF-8 bytes (_write_utf8): print() under an ASCII locale raises
         # on the "ú" in every sentence, and main() would turn each outcome
         # into exit 1, breaking the exit codes a scheduler reads. A job whose
-        # stdout is lines (mutations) has its sentence on stderr.
+        # stdout is lines (mutations, gate) has its sentence on stderr.
         _write_utf8(ran.sentence + "\n",
                     stream=sys.stderr if ran.sentence_to_stderr else sys.stdout)
         return ran.exit_code

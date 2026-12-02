@@ -55,6 +55,20 @@ CACHE_READ_MULTIPLIER = 0.1
 UNRECORDED = "unrecorded"
 
 
+#: The per-turn headroom every capped model call reserves (Rob, 2026-12-01,
+#: cm-8ap.29). `claude --max-budget-usd` is checked after each turn, so one
+#: turn can overshoot the cap; the worst single turn is priced from these.
+#: REVIEW_CONTEXT_TOKENS is the context window measured under `claude -p`
+#: on 2026-12-01 (the payload's modelUsage.<model>.contextWindow, 1M), read
+#: at the cache-read rate; FRESH_TOKENS_PER_TURN is the allowance for
+#: content new to the turn, written to the 1-hour cache; OUTPUT_CAP_TOKENS
+#: is the reply's bound, which fix_step sets as CLAUDE_CODE_MAX_OUTPUT_TOKENS
+#: in every call's environment (shown honoured under `claude -p` the same
+#: day), so the figure holds only while that variable is set.
+REVIEW_CONTEXT_TOKENS = 1_000_000
+FRESH_TOKENS_PER_TURN = 100_000
+OUTPUT_CAP_TOKENS = 32_000
+
 @dataclass(frozen=True)
 class Spend:
     """What a month's ledger read came to, and how much of it was unusable.
@@ -229,6 +243,25 @@ class PriceTable:
             + cache_read_tokens * rate["cache_read"]
         ) / PER_MILLION
 
+
+def turn_headroom(prices, model):
+    """The worst single turn's cost in USD for `model` (Rob, 2026-12-01,
+    cm-8ap.29): REVIEW_CONTEXT_TOKENS at the cache-read rate, plus
+    FRESH_TOKENS_PER_TURN at the 1-hour cache-write rate, plus
+    OUTPUT_CAP_TOKENS at the output rate, priced by `prices` (a PriceTable)
+    through PriceTable.cost, so the cache multipliers and any explicit
+    `cache_read` or `cache_write_1h` entry resolve exactly as for the
+    ledger. claude-opus-5 comes to $2.30 and claude-sonnet-5 to $0.92 at
+    the shipped prices.
+
+    WHY: a `--max-budget-usd` cap is checked after each turn, so a call can
+    spend up to one more turn past it. A caller reserves this much below
+    what remains of its ceiling before it sets a call's cap (the sweep:
+    sweep_job, "The call's cap"; the gate builds its pre-check on it).
+    UnknownModel propagates: a call whose turn cannot be priced cannot be
+    capped."""
+    return prices.cost(model, 0, OUTPUT_CAP_TOKENS, cache_write_tokens=FRESH_TOKENS_PER_TURN,
+                       cache_read_tokens=REVIEW_CONTEXT_TOKENS)
 
 class Budget:
     """Refuses a job whose projected cost would breach the monthly ceiling.

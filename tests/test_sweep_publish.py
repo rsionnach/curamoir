@@ -470,10 +470,14 @@ def test_a_fix_step_that_changed_nothing_is_a_failure(tmp_path, no_real_gh):
 
 @pytest.mark.parametrize("exit_code, payload, why", [
     (3, None, "exited 3"),
-    (0, claude_payloads.error_max_turns(), "reported an error (error_max_turns)"),
+    (0, claude_payloads.error_max_turns(), "the fix step reached its turn limit"),
     # A max-turns stop whose `is_error` is not true: its subtype still says so.
     (0, {**claude_payloads.error_max_turns(), "is_error": False},
-     "reported an error (error_max_turns)"),
+     "the fix step reached its turn limit"),
+    # The budget stop as the CLI gives it: exit 1, named by its stop reason
+    # rather than as "exited 1" (cm-8ap.29; the probe of 2026-12-01).
+    (1, claude_payloads.real_max_budget(), "the fix step reached its budget cap"),
+    (1, claude_payloads.real_max_turns(), "the fix step reached its turn limit"),
 ])
 def test_a_fix_step_that_did_not_finish_is_a_failure_and_is_not_reviewed(
         tmp_path, no_real_gh, exit_code, payload, why):

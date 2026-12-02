@@ -124,8 +124,10 @@ once-per-base rule, provided every line after the decision carries the
 scan's `tier1` field (fix_scope, "The tier1 field").
 
 **Cost.** The scan and the fix step share the run's one budget estimate,
-`budget.per_run_ceiling_usd` (job_guard); the scan is bounded by
-SCAN_MAX_TURNS and SCAN_TIMEOUT. No principle eligible, no candidate file
+`budget.per_run_ceiling_usd` (job_guard), and each call is hard-capped
+below what remains of it (`--max-budget-usd`; sweep_job, "The call's
+cap"; cm-8ap.29); the scan is also bounded by SCAN_MAX_TURNS and
+SCAN_TIMEOUT. No principle eligible, no candidate file
 (`max_files_per_pr: 0` among the ways), or attempts exhausted, means no
 call and no spend. The spend that counts is derived from tokens
 (budget.py): the runner adds the scan's `usage` into the line's top-level
@@ -162,7 +164,7 @@ from curamoir.fix_scope import (
     require_pristine,
     violation_span,
 )
-from curamoir.fix_step import NOT_STARTED, run_fix_step, usable_number
+from curamoir.fix_step import MAX_BUDGET, MAX_TURNS, NOT_STARTED, run_fix_step, usable_number
 from curamoir.git_guard import (
     GitGuardError,
     git,
@@ -188,6 +190,11 @@ MAX_FINDINGS = 50
 #: Backstops for the scan call (the budget is the real bound, job_guard).
 SCAN_MAX_TURNS = 30
 SCAN_TIMEOUT = 900
+
+#: How a FAILED scan's reason, and the sweep's fix-step failure
+#: (sweep_job._unfinished), name the call's own limit that stopped it
+#: (fix_step.FixStepRun.stop_reason), so the two calls word it alike.
+STOPPED_BY = {MAX_BUDGET: "reached its budget cap", MAX_TURNS: "reached its turn limit"}
 
 #: The files a scan may choose: those whose changes the scope check can
 #: review in full (fix_scope parses Python and reads JS/TS declarations).
@@ -690,7 +697,7 @@ def scan_prompt(eligible, candidates):
 
 
 def _call_scan(sandbox, prompt, model=None, timeout=SCAN_TIMEOUT, max_turns=SCAN_MAX_TURNS,
-             claude="claude", before_call=None, runner=LOCAL_RUNNER):
+             claude="claude", before_call=None, runner=LOCAL_RUNNER, *, max_budget_usd):
     """Run the scan call in `sandbox` (fix_step.run_fix_step with
     SCAN_TOOLS) and return its FixStepRun and why the sandbox is not as it
     was afterwards (its git files, its work tree, its HEAD), or None if it
@@ -704,10 +711,11 @@ def _call_scan(sandbox, prompt, model=None, timeout=SCAN_TIMEOUT, max_turns=SCAN
     base, which is refused as a change is (fail closed), and the run must
     reach run_tier1_scan so the refusal carries the call's spend and
     counts as an attempt (fix_scope, "The line's cost"; scan_attempts).
-    `before_call` and `runner` are run_fix_step's."""
+    `before_call`, `runner` and `max_budget_usd` (the call's cap) are
+    run_fix_step's."""
     run = run_fix_step(sandbox, prompt, model=model, timeout=timeout, max_turns=max_turns,
                        claude=claude, tools=SCAN_TOOLS, before_call=before_call,
-                       runner=runner)
+                       max_budget_usd=max_budget_usd, runner=runner)
     try:
         changed = [c.label for c in verify_git_state(run.git_state)]
         changed += list(tree_changes(run.git_state))
@@ -901,9 +909,9 @@ def _field(entry, name):
     return value if isinstance(value, str) else None
 
 
-def run_tier1_scan(sandbox, plan, held_paths, entries, *, cap=None, model=None,
-                   timeout=SCAN_TIMEOUT, max_turns=SCAN_MAX_TURNS, claude="claude",
-                   before_call=None, runner=LOCAL_RUNNER):
+def run_tier1_scan(sandbox, plan, held_paths, entries, *, max_budget_usd, cap=None,
+                   model=None, timeout=SCAN_TIMEOUT, max_turns=SCAN_MAX_TURNS,
+                   claude="claude", before_call=None, runner=LOCAL_RUNNER):
     """Tier 1 for a READY `plan` (plan_scan) in `sandbox`, after the
     idempotence decision was applied to it (so its work list is the
     narrowed one) and before the remedies: choose the candidates, run the
@@ -927,7 +935,14 @@ def run_tier1_scan(sandbox, plan, held_paths, entries, *, cap=None, model=None,
     run_fix_step (cm-2qp.3). It changes nothing for the scan today: the
     toolset is SCAN_TOOLS on both kinds, so the argv is the same on both
     and the scan never gets Bash. It is passed so that any future
-    runner-dependent choice comes from the run's kind, not a default."""
+    runner-dependent choice comes from the run's kind, not a default.
+
+    `max_budget_usd` is the scan call's hard cap in USD, required
+    (fix_step.fix_step_argv's `--max-budget-usd`; Rob, 2026-12-01,
+    cm-8ap.29). The caller computes it (sweep_job, "The call's cap") and
+    does not call this at all when no cap above 0 is left; ValueError, and
+    no call, for one that is not above 0. A scan the cap stopped is FAILED
+    like any other error payload (its `is_error`), with its spend kept."""
     if not plan.will_scan:
         raise ValueError(f"a {plan.status} plan does not scan")
     require_sandbox(sandbox, ScopeCheckError)
@@ -948,6 +963,7 @@ def run_tier1_scan(sandbox, plan, held_paths, entries, *, cap=None, model=None,
                         cursor=cursor, **origin, model=model, reason=PENDING_REASON)
     run, changed = _call_scan(sandbox, prompt, model=model, timeout=timeout,
                               max_turns=max_turns, claude=claude,
+                              max_budget_usd=max_budget_usd,
                               before_call=None if before_call is None
                               else (lambda: before_call(pending)), runner=runner)
     payload = run.payload() or {}
@@ -965,8 +981,12 @@ def run_tier1_scan(sandbox, plan, held_paths, entries, *, cap=None, model=None,
         return Tier1Scan(**failed, started=False,
                          reason="the tier-1 scan could not start: "
                                 + run.stderr.removeprefix(NOT_STARTED).strip())
-    if run.timed_out or run.exit_code != 0 or payload.get("is_error") is True:
-        why = "timed out" if run.timed_out else f"exited {run.exit_code}"
+    stopped = run.stop_reason()
+    if run.timed_out or run.exit_code != 0 or payload.get("is_error") is True or stopped:
+        # A stop at the call's own cap or turn limit is named, so the line
+        # says why the scan has no reply (cm-8ap.29).
+        why = ("timed out" if run.timed_out else STOPPED_BY.get(stopped)
+               or f"exited {run.exit_code}")
         return Tier1Scan(**failed, reason=f"the tier-1 scan {why}")
     try:
         raw = parse_findings(payload.get("result"))

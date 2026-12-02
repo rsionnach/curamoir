@@ -85,8 +85,9 @@ the snapshot follows it.
   fix_counts.ledger_fields (FIX_RECORDS); publish.PublishRefused, nothing
   pushed (PUBLISH).
 - Failures: the fix step did not finish (it could not start, timed out,
-  exited non-zero, or its payload is missing, `is_error`, or has a
-  `subtype` starting with "error", as `error_max_turns` does): no review,
+  was stopped by its own spend cap or turn limit (FixStepRun.stop_reason,
+  named whatever its exit code), exited non-zero, or its payload is
+  missing, `is_error`, or has a `subtype` starting with "error"): no review,
   since a stopped agent may have left a file half-written and gave no
   reply to credit tier-1 fixes by; the fix step changed nothing
   (NOTHING_CHANGED: work remains), or, when the remedies left the agent
@@ -141,6 +142,21 @@ note_cost replaces them with line_cost_fields of every call so far, and
 drops the fields that leaves out (JobRun.unnote): a scan that made no
 call (no candidates, or a `claude` that never started) leaves none.
 
+**The call's cap** (Rob, 2026-12-01, cm-8ap.29). Each model call, the
+tier-1 scan and the fix step, is started with a hard spend cap
+(fix_step's `--max-budget-usd`), call_cap: what remains of the run's
+`budget.per_run_ceiling_usd` after the run's earlier calls, less
+budget.turn_headroom for the call's model, since the cap is checked only
+after each turn and one turn can overshoot it. An earlier call's spend is
+its reported `total_cost_usd`; one that started and reported none counts
+as its whole cap, never as $0 (spent_on). A call whose cap would not be
+above $0 (at the flag's four decimal places), or whose model the price
+table does not cover, is not started: the run is refused, Reason.BUDGET,
+with a line that says which call and why (budget_refusal), and nothing
+after it runs. The ceiling and the prices are the checkout's config, read
+where the branch prefix is (as job_guard reads them for the run's
+estimate); the model is the base's `models.cheap`.
+
 **Which `claude`.** `tools.claude`, by default CLAUDE, a module attribute
 read when SweepTools is made (as github.GH is read when gh runs), so the
 runner's registered body, which makes its SweepTools itself, can be
@@ -167,6 +183,9 @@ from curamoir.budget import (
     CACHE_WRITE_5M_FIELD,
     CACHE_WRITE_FIELD,
     UNRECORDED,
+    PriceTable,
+    UnknownModel,
+    turn_headroom,
 )
 from curamoir.config import ConfigError, GithubApi
 from curamoir.fix_counts import (
@@ -207,6 +226,7 @@ from curamoir.sweep import LintUntrusted
 from curamoir.sweep_pr import commit_message, final_body, pr_title, sweep_branch
 from curamoir.tier1 import (
     SCAN_TIMEOUT,
+    STOPPED_BY,
     ScanRefused,
     Tier1Plan,
     Tier1Scan,
@@ -290,6 +310,44 @@ NO_FILES_ALLOWED = ("sweep.max_files_per_pr is 0, so no PR may carry a file: no 
 
 def _utc_now():
     return datetime.now(timezone.utc)
+
+
+def call_cap(ceiling_usd, spent_usd, headroom_usd):
+    """A model call's `--max-budget-usd` (module docstring, "The call's
+    cap"): `ceiling_usd`, the run's per-run ceiling, less `spent_usd`,
+    what the run's earlier calls spent (spent_on), less `headroom_usd`,
+    budget.turn_headroom for the call's model. Rounded to the flag's four
+    decimal places, so a remainder that is float noise reads as $0 and a
+    cap the caller compares with 0 is the cap the CLI is given. Pure; it
+    may be 0 or below, which the caller refuses."""
+    return round(ceiling_usd - spent_usd - headroom_usd, 4)
+
+
+def spent_on(scan, cap_usd):
+    """What `scan`, a tier1.Tier1Scan run under `cap_usd`, counts as spent
+    against the run's ceiling: nothing when it made no call
+    (Tier1Scan.called), its reported `cost_usd` when it gave one, and
+    otherwise its whole cap (cm-8ap.29), since a call that started and
+    reported no cost may have spent up to it. Not the cap plus a turn's
+    headroom, though such a call may have overshot by that much: with the
+    sweep's two calls it makes no difference (an unreported scan already
+    leaves the fix step a cap of $0), but a third call after them would
+    have to count it."""
+    if not scan.called:
+        return 0.0
+    return scan.cost_usd if scan.cost_usd is not None else cap_usd
+
+
+def budget_refusal(call, model, ceiling_usd, spent_usd, headroom_usd):
+    """The refusal sentence for `call` ("the tier-1 scan", "the fix step")
+    not started because its cap would not be above $0 (module docstring,
+    "The call's cap")."""
+    left = ceiling_usd - spent_usd
+    return (f"{call} was not started: the ${ceiling_usd:.2f} per-run ceiling "
+            f"(budget.per_run_ceiling_usd) leaves ${max(left, 0):.2f} after this run's "
+            f"earlier calls (${spent_usd:.2f}, a call that reported no cost counted as its "
+            f"whole cap), which is not above the ${headroom_usd:.2f} one turn of {model!r} "
+            "can overshoot a cap by, so no spend cap above $0 is left for it")
 
 
 def _claude():
@@ -401,6 +459,13 @@ class _Sweep:
         #: then the Tier1Plan, then the Tier1Scan (its pending FAILED one
         #: while the call runs) or the ScanRefused.
         self.tier1_state = None
+        #: The checkout's `budget.per_run_ceiling_usd` and price table, set
+        #: by execute with the branch prefix, and what the run's calls have
+        #: spent against the ceiling so far (module docstring, "The call's
+        #: cap").
+        self.ceiling_usd = None
+        self.prices = None
+        self.spent_usd = 0.0
 
     def refuse(self, reason, message, **fields):
         """Record a refusal, with the tier1 field once step 2b(i) set it."""
@@ -420,7 +485,10 @@ class _Sweep:
         # read it (job_guard.job_gateway): a config that cannot be loaded is
         # refused before gh is asked anything or a sandbox is made.
         try:
-            self.branch_prefix = strict_config(self.repo)["guardrails"]["branch_prefix"]
+            config = strict_config(self.repo)
+            self.branch_prefix = config["guardrails"]["branch_prefix"]
+            self.ceiling_usd = config["budget"]["per_run_ceiling_usd"]
+            self.prices = PriceTable(config["budget"]["prices"])
         except ConfigError as error:
             self.refuse(Reason.GUARD_ERROR, f"the sweep could not read its config: {error}")
             return
@@ -478,6 +546,25 @@ class _Sweep:
         self.run.unnote(*(COST_FIELDS - cost.keys()))
         self.run.note(**cost, **self.tier1_state.ledger_fields())
 
+    def cap_for(self, call, model):
+        """The cap for `call` on `model` (call_cap), or None once the run is
+        refused (Reason.BUDGET) because it would not be above $0 or
+        `model` cannot be priced: the call is then not started (module
+        docstring, "The call's cap")."""
+        try:
+            headroom = turn_headroom(self.prices, model)
+        except UnknownModel:
+            self.refuse(Reason.BUDGET, f"{call} was not started: its model {model!r} is not "
+                        "in budget.prices, so the turn it may overshoot its cap by cannot be "
+                        "priced and the call cannot be capped")
+            return None
+        cap = call_cap(self.ceiling_usd, self.spent_usd, headroom)
+        if cap <= 0:
+            self.refuse(Reason.BUDGET, budget_refusal(call, model, self.ceiling_usd,
+                                                      self.spent_usd, headroom))
+            return None
+        return cap
+
     def note_scan_pending(self, model, pending):
         """run_tier1_scan's `before_call`: `pending`, the FAILED scan of this
         call, becomes `tier1_state` (an attempt, if the run ends now), and
@@ -523,11 +610,15 @@ class _Sweep:
 
         # Step 2c: tier 1.
         if plan.will_scan:
+            scan_cap = self.cap_for("the tier-1 scan", model)
+            if scan_cap is None:
+                return
             try:
                 # Noted just before the call, corrected after it ("The
                 # line's cost" in the module docstring).
                 scan = run_tier1_scan(sandbox, plan, decision.held_paths,
-                                      run.ledger.entries(), model=model,
+                                      run.ledger.entries(), max_budget_usd=scan_cap,
+                                      model=model,
                                       timeout=self.tools.scan_timeout,
                                       claude=self.tools.claude,
                                       before_call=partial(self.note_scan_pending, model),
@@ -538,6 +629,7 @@ class _Sweep:
                 self.refuse(Reason.SANDBOX, error)
                 return
             self.tier1_state = scan
+            self.spent_usd += spent_on(scan, scan_cap)
             self.note_cost(model)
             sandbox.work_list = with_findings(sandbox.work_list, scan)
             decision = decision.after_tier1(sandbox.work_list, scan)
@@ -583,6 +675,9 @@ class _Fix:
         agent_work = remedies.for_agent(sandbox.work_list)
         # Steps 4 and 5: the fix step, then its review.
         if agent_work.items or agent_work.tier1:
+            fix_cap = owner.cap_for("the fix step", self.model)
+            if fix_cap is None:
+                return
             test_command = _hosted_test_command(sandbox, self.run.runner)
             prompt = fix_prompt(agent_work, base_principles(sandbox), runner=self.run.runner,
                                 test_command=test_command)
@@ -598,7 +693,7 @@ class _Fix:
                                    before_call=partial(owner.note_cost, self.model,
                                                        pending=True),
                                    runner=self.run.runner, test_command=test_command,
-                                   **options)
+                                   max_budget_usd=fix_cap, **options)
             owner.note_cost(self.model, fix_run=fix_run)
             unfinished = _unfinished(fix_run)
             if unfinished:
@@ -760,7 +855,8 @@ class _Fix:
 
 def _unfinished(fix_run):
     """Why the fix step did not finish, or "" when it did (module docstring,
-    "What each outcome writes"): it could not start, timed out, exited
+    "What each outcome writes"): it could not start, timed out, was stopped
+    by its own spend cap or turn limit (named as tier1 names it), exited
     non-zero, or printed no payload, or one whose `is_error` is anything
     but False (absent is False) or whose `subtype` starts with "error" in
     any case (`error_max_turns`). What it said on stderr is quoted redacted
@@ -771,6 +867,13 @@ def _unfinished(fix_run):
         return fix_run.stderr.strip() or "the fix step could not start"
     if fix_run.timed_out:
         return "the fix step timed out, so nothing it left was reviewed or opened as a PR"
+    # Before the exit code: the CLI exits 1 on a budget stop (cm-8ap.29),
+    # and the line must say which limit stopped the step, as the scan's does.
+    stopped = STOPPED_BY.get(fix_run.stop_reason())
+    if stopped:
+        said = github.quote_output(fix_run.stderr)
+        return (f"the fix step {stopped}, so nothing it left was reviewed or opened as a PR"
+                + (f" (it said: {said})" if said else ""))
     payload = fix_run.payload()
     # Finished only with `is_error` exactly False (or absent) and no
     # `subtype` starting "error", in any case (`error_max_turns`,

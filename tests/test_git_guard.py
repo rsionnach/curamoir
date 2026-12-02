@@ -13,6 +13,7 @@ the assertion is that the marker never appears.
 
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -191,6 +192,28 @@ def test_git_is_bounded_and_its_whole_process_group_is_killed(tmp_path, monkeypa
 
     assert time.monotonic() - started < 15
     assert not marker.exists(), "the grandchild outlived the timeout"
+
+
+def test_on_start_gets_the_running_process_in_the_file_backed_path_too(tmp_path):
+    """run_in_group(tail_bytes=...) keeps on_start's contract: the hook gets
+    the Popen once it has started and before the wait, so another thread can
+    kill the group (gate/rounds.run_round1); the wait then returns as for
+    any other exit. The hook kills the group itself here: without the call
+    the sleep runs into the timeout."""
+    seen = []
+
+    def hook(process):
+        seen.append((type(process), process.poll()))
+        os.killpg(process.pid, signal.SIGKILL)
+
+    started = time.monotonic()
+    done = git_guard.run_in_group([sys.executable, "-c", "import time; time.sleep(60)"],
+                                  cwd=str(tmp_path), env=dict(os.environ), timeout=20,
+                                  tail_bytes=1024, on_start=hook)
+
+    assert seen == [(subprocess.Popen, None)]  # running when the hook was called
+    assert done.returncode == -signal.SIGKILL
+    assert time.monotonic() - started < 15
 
 
 def test_resolve_base_refuses_an_option_and_a_non_commit(tmp_path):

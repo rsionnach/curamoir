@@ -106,3 +106,71 @@ def test_the_shipped_configuration_still_validates():
 
     assert load_config(DEFAULTS)
     assert load_config_text(Path("templates/curamoir.yaml").read_text(encoding="utf-8"))
+
+
+# --- the gate's keys (cm-8ap.29) ---------------------------------------------
+
+def test_the_gate_defaults_round_trip():
+    from curamoir.config import DEFAULTS
+
+    gate = load_config(DEFAULTS)["gate"]
+
+    assert gate["round0"] == {"steps": {}, "suite": "", "timeout_seconds": 1800,
+                              "accepted_skips": []}
+    assert gate["test_paths"] == ["tests"] and gate["test_excludes"] == []
+    assert {lens: tier["review"] for lens, tier in gate["tiers"].items()} == {
+        "correctness": "deep", "edge_cases": "deep", "provenance": "deep", "clarity": "cheap"}
+    # max_turns 80 and the gate's own $15 per-run ceiling: Rob, 2026-12-01.
+    assert gate["review"] == {"max_turns": 80, "timeout_seconds": 1200}
+    assert gate["per_run_ceiling_usd"] == 15
+    assert gate["worktrees"] == {"max_parallel": 2}
+
+
+def test_a_configured_gate_block_is_accepted_and_keeps_the_other_defaults():
+    gate = load_config({"gate": {
+        "round0": {"steps": {"lint": "uv run curamoir-lint", "ruff": "ruff check 'a b'"},
+                   "suite": "python3 -m pytest -q"},
+        "tiers": {"clarity": {"review": "deep"}}}})["gate"]
+
+    assert list(gate["round0"]["steps"]) == ["lint", "ruff"]
+    assert gate["round0"]["timeout_seconds"] == 1800
+    assert gate["tiers"]["clarity"]["review"] == "deep"
+    assert gate["tiers"]["correctness"]["review"] == "deep"
+
+
+def test_accepted_skips_is_a_list_of_strings():
+    reasons = ["uv is not installed, so the wheel cannot be built and installed"]
+    gate = load_config({"gate": {"round0": {"accepted_skips": reasons}}})["gate"]
+    assert gate["round0"]["accepted_skips"] == reasons
+
+    with pytest.raises(ConfigError, match="accepted_skips"):
+        load_config({"gate": {"round0": {"accepted_skips": "one reason"}}})
+
+
+@pytest.mark.parametrize("given, key", [
+    ({"round0": {"steps": {"lint": ""}}}, "gate.round0.steps.lint"),
+    ({"round0": {"steps": {"lint": "   "}}}, "gate.round0.steps.lint"),
+    ({"round0": {"steps": {"lint": 3}}}, "gate.round0.steps.lint"),
+    ({"round0": {"steps": {"lint": "echo 'unclosed"}}}, "gate.round0.steps.lint"),
+    ({"round0": {"steps": {"suite": "pytest"}}}, "gate.round0.steps.suite"),
+    ({"round0": {"steps": {"": "pytest"}}}, "gate.round0.steps"),
+    ({"round0": {"steps": ["pytest"]}}, "gate.round0.steps"),
+    ({"round0": {"suite": 3}}, "gate.round0.suite"),
+    ({"round0": {"timeout_seconds": 0}}, "gate.round0.timeout_seconds"),
+    ({"test_paths": "tests"}, "gate.test_paths"),
+    ({"test_excludes": [1]}, "gate.test_excludes"),
+    ({"tiers": {"clarity": {"review": "none"}}}, "gate.tiers.clarity.review"),
+    ({"tiers": {"correctness": {"review": "Deep"}}}, "gate.tiers.correctness.review"),
+    ({"tiers": {"excellence": {"review": "deep"}}}, "gate.tiers.excellence"),
+    ({"review": {"max_turns": 0}}, "gate.review.max_turns"),
+    ({"review": {"timeout_seconds": 1.5}}, "gate.review.timeout_seconds"),
+    ({"per_run_ceiling_usd": -1}, "gate.per_run_ceiling_usd"),
+    ({"per_run_ceiling_usd": float("nan")}, "gate.per_run_ceiling_usd"),
+    ({"per_run_ceiling_usd": "15"}, "gate.per_run_ceiling_usd"),
+    ({"per_run_ceiling_usd": True}, "gate.per_run_ceiling_usd"),
+])
+def test_a_bad_gate_value_is_refused_by_key(given, key):
+    with pytest.raises(ConfigError) as caught:
+        load_config({"gate": given})
+
+    assert key in str(caught.value)

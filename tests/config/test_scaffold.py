@@ -175,6 +175,21 @@ def test_the_written_config_validates_and_keeps_its_comments(tmp_path):
     assert load_config_text(text)["version"] == 1
 
 
+def test_the_written_config_carries_the_shipped_budget_ceilings(tmp_path):
+    """The template's sweep per-run ceiling is the shipped default, $5
+    (Rob, 2026-12-01), as its monthly ceiling is."""
+    import yaml
+
+    from curamoir.config import DEFAULTS
+
+    repo = make_repo(tmp_path, {"pyproject.toml": "", "src/a/__init__.py": ""})
+    init_repo(repo)
+
+    written = yaml.safe_load((repo / ".curamoir" / "curamoir.yaml").read_text(encoding="utf-8"))
+    assert written["budget"]["per_run_ceiling_usd"] == DEFAULTS["budget"]["per_run_ceiling_usd"]
+    assert DEFAULTS["budget"]["per_run_ceiling_usd"] == 5
+
+
 def test_detected_modules_are_written_into_the_config(tmp_path):
     from curamoir.config import load_config_text
 
