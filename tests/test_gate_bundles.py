@@ -1,0 +1,236 @@
+"""The replay corpus's bundles: fetched once, verified by size and sha256 on
+every use, cached, and checked out at the entry's recorded tree (cm-8ap.12;
+spec v1.21 §11 "Replay corpus", E5-R26)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+
+import pytest
+
+from curamoir.gate.bundles import (
+    Bundle,
+    BundleError,
+    cache_dir,
+    checkout,
+    fetch,
+    load_bundles,
+    verify_entry,
+)
+from curamoir.gate.corpus import corpus_root, load_corpus, load_entry
+from tests.corpus_fixtures import bundle_meta, make_bundle, write_entry
+from tests.repo_root import REPO_ROOT
+
+
+class Opener:
+    """Serves bytes as urlopen would, counting calls and bytes read."""
+
+    def __init__(self, data: bytes):
+        self.data = data
+        self.calls: list = []
+        self.read_bytes = 0
+
+    def __call__(self, url, timeout=None):
+        self.calls.append((url, timeout))
+        opener = self
+
+        class Response(io.BytesIO):
+            def read(self, n=-1):
+                chunk = super().read(n)
+                opener.read_bytes += len(chunk)
+                return chunk
+
+        return Response(self.data)
+
+
+@pytest.fixture
+def made(tmp_path):
+    return make_bundle(tmp_path / "src")
+
+
+def _bundle(made, **over):
+    fields = {"repo": made["repo"], "url": "https://example.invalid/demo.bundle",
+              "sha256": made["sha256"], "size": made["size"], "release_tag": "corpus-v1"}
+    fields.update(over)
+    return Bundle(**fields)
+
+
+def _leftovers(cache):
+    return sorted(p.name for p in cache.rglob("*") if p.is_file())
+
+
+def test_a_fetched_bundle_is_verified_and_cached(tmp_path, made):
+    opener = Opener(made["data"])
+    cache = tmp_path / "cache"
+    path = fetch(_bundle(made), cache, opener=opener)
+    assert path == cache / "corpus-v1" / "demo.bundle"
+    assert path.read_bytes() == made["data"]
+    assert opener.calls == [("https://example.invalid/demo.bundle", 60)]
+    assert fetch(_bundle(made), cache, opener=opener) == path
+    assert len(opener.calls) == 1
+    assert _leftovers(cache) == ["demo.bundle"]
+
+
+def test_a_sha256_mismatch_is_refused_and_leaves_nothing(tmp_path, made):
+    cache = tmp_path / "cache"
+    with pytest.raises(BundleError, match=r"demo.*sha256"):
+        fetch(_bundle(made, sha256="0" * 64), cache, opener=Opener(made["data"]))
+    assert _leftovers(cache) == []
+
+
+def test_a_short_download_is_refused_and_leaves_nothing(tmp_path, made):
+    cache = tmp_path / "cache"
+    with pytest.raises(BundleError, match=r"demo.*size"):
+        fetch(_bundle(made), cache, opener=Opener(made["data"][:-1]))
+    assert _leftovers(cache) == []
+
+
+def test_an_oversized_download_is_stopped_and_removed(tmp_path, made):
+    cache = tmp_path / "cache"
+    opener = Opener(made["data"] + b"x" * (10 * 1024 * 1024))
+    with pytest.raises(BundleError, match=r"demo.*size"):
+        fetch(_bundle(made), cache, opener=opener)
+    assert opener.read_bytes <= made["size"] + 1
+    assert _leftovers(cache) == []
+
+
+def test_a_corrupt_cached_bundle_is_fetched_again(tmp_path, made):
+    cache = tmp_path / "cache"
+    opener = Opener(made["data"])
+    path = fetch(_bundle(made), cache, opener=opener)
+    path.write_bytes(made["data"][:-1] + bytes([made["data"][-1] ^ 1]))
+    assert fetch(_bundle(made), cache, opener=opener) == path
+    assert len(opener.calls) == 2
+    assert path.read_bytes() == made["data"]
+
+
+def test_a_failed_download_is_a_bundle_error(tmp_path, made):
+    def broken(url, timeout=None):
+        raise OSError("network is unreachable")
+    with pytest.raises(BundleError, match=r"demo.*unreachable"):
+        fetch(_bundle(made), tmp_path / "cache", opener=broken)
+
+
+def _bundles_json(root, **over):
+    entry = {"repo": "demo", "asset": "demo.bundle", "sha256": "a" * 64, "size": 10,
+             "release_tag": "corpus-v1", "url": "https://example.invalid/demo.bundle",
+             "git_version": "git version 2.39.3"}
+    entry.update(over)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "bundles.json").write_text(json.dumps(
+        {"schema_version": 1, "repository": "x/y", "release_tag": "corpus-v1",
+         "bundles": [entry]}))
+    return root
+
+
+def test_the_delivered_bundles_json_loads():
+    bundles = load_bundles(corpus_root(REPO_ROOT))
+    assert len(bundles) == 8
+    assert all(b.url.startswith("https://") and b.release_tag == "corpus-v1"
+               for b in bundles.values())
+
+
+def test_a_non_https_url_is_refused(tmp_path):
+    root = _bundles_json(tmp_path, url="http://example.invalid/demo.bundle")
+    with pytest.raises(BundleError, match=r"demo.*https"):
+        load_bundles(root)
+
+
+@pytest.mark.parametrize("over", [{"repo": "../x"}, {"release_tag": "a/b"},
+                                  {"sha256": "nothex"}, {"size": 0}, {"size": True}])
+def test_a_malformed_bundle_record_is_refused(tmp_path, over):
+    with pytest.raises(BundleError):
+        load_bundles(_bundles_json(tmp_path, **over))
+
+
+def test_a_missing_field_is_refused(tmp_path):
+    root = _bundles_json(tmp_path)
+    data = json.loads((root / "bundles.json").read_text())
+    del data["bundles"][0]["sha256"]
+    (root / "bundles.json").write_text(json.dumps(data))
+    with pytest.raises(BundleError, match=r"sha256"):
+        load_bundles(root)
+
+
+def test_the_cache_follows_xdg(tmp_path):
+    assert cache_dir({"XDG_CACHE_HOME": str(tmp_path)}) == tmp_path / "curamoir" / "corpus"
+    assert cache_dir({"HOME": str(tmp_path)}) == tmp_path / ".cache" / "curamoir" / "corpus"
+
+
+def _entry(tmp_path, made, **over):
+    meta = bundle_meta(made)
+    meta.update(over)
+    return load_entry(write_entry(tmp_path / "corpus", "e1", meta_extra=meta))
+
+
+def _head(path):
+    from curamoir.git_guard import git
+    return git(path, "rev-parse", "HEAD").decode().strip()
+
+
+def test_checkout_lands_on_the_synthetic_head_with_its_tree(tmp_path, made):
+    entry = _entry(tmp_path, made)
+    dest = tmp_path / "checkout"
+    assert checkout(made["path"], entry, dest) == (made["base"], made["head"])
+    assert _head(dest) == made["head"]
+    assert (dest / "b.py").read_text() == "X = 1\n"
+
+
+def test_a_head_missing_from_the_bundle_is_refused_by_entry_name(tmp_path, made):
+    entry = _entry(tmp_path, made, synthetic_head="1" * 40)
+    with pytest.raises(BundleError, match=r"e1.*synthetic_head"):
+        checkout(made["path"], entry, tmp_path / "checkout")
+
+
+def test_a_tree_that_differs_from_tree_sha_is_refused(tmp_path, made):
+    entry = _entry(tmp_path, made, tree_sha=made["base_tree"])
+    with pytest.raises(BundleError, match=r"e1.*tree"):
+        checkout(made["path"], entry, tmp_path / "checkout")
+
+
+def test_a_base_tree_that_differs_is_refused(tmp_path, made):
+    entry = _entry(tmp_path, made, base_tree=made["tree_sha"])
+    with pytest.raises(BundleError, match=r"e1.*base_tree"):
+        checkout(made["path"], entry, tmp_path / "checkout")
+
+
+def test_a_commit_given_as_an_option_is_refused(tmp_path, made):
+    entry = _entry(tmp_path, made, synthetic_head="--output=/tmp/x")
+    with pytest.raises(BundleError, match=r"e1.*synthetic_head"):
+        checkout(made["path"], entry, tmp_path / "checkout")
+
+
+def test_an_unreadable_bundle_is_refused_by_entry_name(tmp_path, made):
+    bad = tmp_path / "bad.bundle"
+    bad.write_bytes(b"not a bundle")
+    with pytest.raises(BundleError, match=r"e1"):
+        checkout(bad, _entry(tmp_path, made), tmp_path / "checkout")
+
+
+@pytest.mark.skipif(os.environ.get("CURAMOIR_CORPUS_FETCH") != "1",
+                    reason="the real corpus-v1 fetch (about 122 MB) runs only with "
+                           "CURAMOIR_CORPUS_FETCH=1")
+def test_the_real_corpus_v1_bundles_fetch_and_every_entry_checks_out(tmp_path):
+    root = corpus_root(REPO_ROOT)
+    bundles = load_bundles(root)
+    paths = {repo: fetch(b, cache_dir()) for repo, b in bundles.items()}
+    repos = {}
+    for repo, path in paths.items():
+        dest = tmp_path / repo
+        dest.mkdir()
+        from curamoir.gate.bundles import import_bundle
+        import_bundle(path, dest)
+        repos[repo] = dest
+    verified, unavailable = [], []
+    for entry in load_corpus(root):
+        if entry.meta.get("bundle") is None:
+            unavailable.append(entry.name)
+            continue
+        verify_entry(repos[entry.meta["bundle"]["repo"]], entry)
+        verified.append(entry.name)
+    print(f"bundles {len(paths)}, bytes {sum(p.stat().st_size for p in paths.values())}, "
+          f"entries verified {len(verified)}, unavailable {unavailable}")
+    assert unavailable == ["opensrm-jmy.7"]
+    assert len(verified) == 133

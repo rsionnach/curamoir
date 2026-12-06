@@ -49,3 +49,51 @@ def write_entry(root: Path, name: str, *, rounds: list | None = None,
 def first_round(lens: str, *severities: str, iteration: int = 1) -> dict:
     return {"lens": lens, "iteration": iteration, "recorded_iteration": None,
             "findings": [finding(lens, s, claim=f"claim {i}") for i, s in enumerate(severities)]}
+
+
+_GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def _git(repo: Path, *args: str) -> str:
+    import os
+    import subprocess
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(_GIT_ENV)
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
+                          text=True, env=env).stdout.strip()
+
+
+def make_bundle(tmp: Path, name: str = "demo") -> dict:
+    """A two-commit repository bundled whole: the bundle's path, the base and
+    head commits and their trees, and the bundle's sha256 and size."""
+    import hashlib
+    src = tmp / f"{name}-src"
+    src.mkdir(parents=True)
+    _git(src, "init", "-q", "-b", "main")
+    (src / "a.py").write_text("def f():\n    return 1\n")
+    _git(src, "add", "a.py")
+    _git(src, "commit", "-q", "-m", "base")
+    base = _git(src, "rev-parse", "HEAD")
+    (src / "a.py").write_text("def f():\n    return 2\n")
+    (src / "b.py").write_text("X = 1\n")
+    _git(src, "add", "a.py", "b.py")
+    _git(src, "commit", "-q", "-m", "head")
+    head = _git(src, "rev-parse", "HEAD")
+    path = tmp / f"{name}.bundle"
+    _git(src, "bundle", "create", str(path), "--all")
+    data = path.read_bytes()
+    return {"path": path, "base": base, "head": head,
+            "base_tree": _git(src, "rev-parse", f"{base}^{{tree}}"),
+            "tree_sha": _git(src, "rev-parse", f"{head}^{{tree}}"),
+            "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "data": data,
+            "repo": name}
+
+
+def bundle_meta(made: dict) -> dict:
+    """``write_entry``'s ``meta_extra`` for an entry at ``make_bundle``'s commits."""
+    return {"repo": made["repo"], "synthetic_base": made["base"],
+            "synthetic_head": made["head"], "base_tree": made["base_tree"],
+            "tree_sha": made["tree_sha"],
+            "bundle": {"repo": made["repo"], "sha256": made["sha256"]}}
