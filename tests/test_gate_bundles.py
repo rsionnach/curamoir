@@ -238,7 +238,5 @@ def test_the_real_corpus_v1_bundles_fetch_and_every_entry_checks_out(tmp_path):
             continue
         verify_entry(repos[entry.meta["bundle"]["repo"]], entry)
         verified.append(entry.name)
-    print(f"bundles {len(paths)}, bytes {sum(p.stat().st_size for p in paths.values())}, "
-          f"entries verified {len(verified)}, unavailable {unavailable}")
     assert unavailable == ["opensrm-jmy.7"]
     assert len(verified) == 133

@@ -228,14 +228,11 @@ def _pairs(text, n_recorded: int, n_raised: int):
 
 
 def judge(recorded: list, raised: list, sandbox, model: str, *, runner,
-          run_review: Callable = fix_step.run_review_step, claude=None,
-          timeout=None) -> Judged:
+          run_review: Callable = fix_step.run_review_step, timeout=None) -> Judged:
     """One capped cheap-tier claim-equivalence call (module docstring,
     "Recall is telemetry")."""
     options = {"max_budget_usd": JUDGE_CAP_USD, "max_turns": JUDGE_MAX_TURNS,
                "runner": runner}
-    if claude is not None:
-        options["claude"] = claude
     if timeout is not None:
         options["timeout"] = timeout
     try:

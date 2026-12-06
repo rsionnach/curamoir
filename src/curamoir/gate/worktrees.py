@@ -160,14 +160,16 @@ class RunWorktrees:
         self.created.append(str(path))
         return path
 
-    def clone(self, base_ref):
+    def clone(self, base_ref, source=None):
         """A ``git_guard.Sandbox`` at ``base_ref`` inside the run directory
-        (module docstring, "The gate's clone"). WorktreeError if it cannot
-        be made; prepare_sandbox removes what it made then, and what it
-        could not remove (it only warns) is removed or reported on leaving
-        the run (_leftovers)."""
+        (module docstring, "The gate's clone"), cloned from ``source`` when
+        given (the corpus replay's imported bundle) and the repository
+        otherwise. WorktreeError if it cannot be made; prepare_sandbox
+        removes what it made then, and what it could not remove (it only
+        warns) is removed or reported on leaving the run (_leftovers)."""
         try:
-            sandbox = prepare_sandbox(self.repo, base_ref, parent=str(self.directory))
+            sandbox = prepare_sandbox(self.repo if source is None else source, base_ref,
+                                      parent=str(self.directory))
         except GitGuardError as error:
             raise WorktreeError(f"a clone could not be made in {self.directory}: "
                                 f"{error}") from error

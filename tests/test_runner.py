@@ -117,8 +117,8 @@ def observe_steps(monkeypatch, job):
 
 # One registry, one guarded path, one line.
 
-def test_brief_sweep_mutations_and_gate_are_registered_and_the_unbuilt_jobs_are_not():
-    assert set(JOBS) == {"brief", "gate", "mutations", "sweep"}
+def test_brief_sweep_mutations_gate_and_replay_are_registered_and_the_unbuilt_jobs_are_not():
+    assert set(JOBS) == {"brief", "gate", "mutations", "replay", "sweep"}
     assert set(NOT_YET_BUILT) == {"review", "smoke", "sync", "grade"}
 
 
@@ -308,7 +308,7 @@ def test_an_unknown_job_exits_non_zero_listing_the_jobs_and_writes_no_line(repo,
 
     assert code == EXIT_NOT_A_JOB
     out = capsys.readouterr().out
-    assert "'deploy'" in out and "brief, gate, mutations, sweep" in out
+    assert "'deploy'" in out and "brief, gate, mutations, replay, sweep" in out
     assert repo.ledger().entries() == []
 
 

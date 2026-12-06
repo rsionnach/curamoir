@@ -111,6 +111,8 @@ from curamoir.job_guard import UNUSABLE_ROOT, run_guarded
 from curamoir.job_run import FAILURE, REFUSED, SUCCESS, UNKNOWN
 from curamoir.mutations_job import OPTIONS as MUTATION_OPTIONS
 from curamoir.mutations_job import run_mutations_job
+from curamoir.replay_job import fallback_line as replay_fallback_line
+from curamoir.replay_job import run_replay_job
 from curamoir.sweep_job import run_sweep
 from curamoir.termination import Terminated
 
@@ -230,6 +232,10 @@ JOBS = {
     "gate": Job(body=run_gate_job, opens_prs=False, runs_uninitialised=False,
                 options=("bead", "base", "head"), optional_options=("branch", "brief"),
                 lines_on_stdout=True, fallback_line=gate_fallback_line),
+    # cm-8ap.12: the corpus replay and the R5-R58 tripwire (replay_job's docstring).
+    "replay": Job(body=run_replay_job, opens_prs=False, runs_uninitialised=False,
+                  optional_options=("corpus",), lines_on_stdout=True,
+                  fallback_line=replay_fallback_line),
 }
 
 #: E10-R1's other jobs, with the bead that builds each; cm-x5a.1 registers

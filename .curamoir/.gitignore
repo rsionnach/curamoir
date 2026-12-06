@@ -4,6 +4,8 @@ state/lock
 # The gate's round records: a record cannot be committed in the tree its
 # verdict is keyed to, or committing it would make that verdict stale.
 state/r5/
+# The corpus replay's output (curamoir run replay).
+state/replay/
 curamoir.yaml.new
 # A writer killed mid-write leaves one of these; it is never content.
 *.tmp

@@ -80,6 +80,8 @@ def main(argv=None):
     run.add_argument("--bead", help="gate: the bead the record is kept under")
     run.add_argument("--branch", help="gate (optional): the branch the record names "
                                       "(default: the checkout's current branch)")
+    run.add_argument("--corpus", help="replay (optional): the one corpus entry to run, by "
+                                      "name or path (default: the R5-R58 tripwire's five)")
 
     state = subcommands.add_parser(
         "state", help="the hosted runner's ledger on its state branch")
@@ -149,7 +151,7 @@ def _run(arguments):
         ran = run_job(arguments.repo, arguments.job,
                       options={"base": arguments.base, "head": arguments.head,
                                "brief": arguments.brief, "bead": arguments.bead,
-                               "branch": arguments.branch},
+                               "branch": arguments.branch, "corpus": arguments.corpus},
                       emit=lambda text: _write_utf8(text + "\n"),
                       notice=lambda text: _write_utf8(text + "\n", stream=sys.stderr))
         # As UTF-8 bytes (_write_utf8): print() under an ASCII locale raises
