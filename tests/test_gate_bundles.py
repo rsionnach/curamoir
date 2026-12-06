@@ -14,8 +14,8 @@ from curamoir.gate.bundles import (
     Bundle,
     BundleError,
     cache_dir,
-    checkout,
     fetch,
+    import_bundle,
     load_bundles,
     verify_entry,
 )
@@ -165,48 +165,57 @@ def _entry(tmp_path, made, **over):
     return load_entry(write_entry(tmp_path / "corpus", "e1", meta_extra=meta))
 
 
-def _head(path):
-    from curamoir.git_guard import git
-    return git(path, "rev-parse", "HEAD").decode().strip()
+@pytest.fixture
+def imported(tmp_path, made):
+    dest = tmp_path / "imported"
+    import_bundle(made["path"], dest)
+    return dest
 
 
-def test_checkout_lands_on_the_synthetic_head_with_its_tree(tmp_path, made):
+def test_an_imported_bundle_verifies_the_entry_and_a_clone_has_its_commits(tmp_path, made,
+                                                                            imported):
+    from curamoir.git_guard import git, prepare_sandbox
     entry = _entry(tmp_path, made)
-    dest = tmp_path / "checkout"
-    assert checkout(made["path"], entry, dest) == (made["base"], made["head"])
-    assert _head(dest) == made["head"]
-    assert (dest / "b.py").read_text() == "X = 1\n"
+    verify_entry(imported, entry)
+    sandbox = prepare_sandbox(imported, made["head"], parent=str(tmp_path))
+    try:
+        assert git(sandbox.path, "rev-parse", "HEAD").decode().strip() == made["head"]
+        assert (sandbox.path / "b.py").read_text() == "X = 1\n"
+        git(sandbox.path, "cat-file", "-e", f"{made['base']}^{{commit}}")
+    finally:
+        sandbox.cleanup()
 
 
-def test_a_head_missing_from_the_bundle_is_refused_by_entry_name(tmp_path, made):
+def test_a_head_missing_from_the_bundle_is_refused_by_entry_name(tmp_path, made, imported):
     entry = _entry(tmp_path, made, synthetic_head="1" * 40)
     with pytest.raises(BundleError, match=r"e1.*synthetic_head"):
-        checkout(made["path"], entry, tmp_path / "checkout")
+        verify_entry(imported, entry)
 
 
-def test_a_tree_that_differs_from_tree_sha_is_refused(tmp_path, made):
+def test_a_tree_that_differs_from_tree_sha_is_refused(tmp_path, made, imported):
     entry = _entry(tmp_path, made, tree_sha=made["base_tree"])
     with pytest.raises(BundleError, match=r"e1.*tree"):
-        checkout(made["path"], entry, tmp_path / "checkout")
+        verify_entry(imported, entry)
 
 
-def test_a_base_tree_that_differs_is_refused(tmp_path, made):
+def test_a_base_tree_that_differs_is_refused(tmp_path, made, imported):
     entry = _entry(tmp_path, made, base_tree=made["tree_sha"])
     with pytest.raises(BundleError, match=r"e1.*base_tree"):
-        checkout(made["path"], entry, tmp_path / "checkout")
+        verify_entry(imported, entry)
 
 
-def test_a_commit_given_as_an_option_is_refused(tmp_path, made):
+def test_a_commit_given_as_an_option_is_refused(tmp_path, made, imported):
     entry = _entry(tmp_path, made, synthetic_head="--output=/tmp/x")
     with pytest.raises(BundleError, match=r"e1.*synthetic_head"):
-        checkout(made["path"], entry, tmp_path / "checkout")
+        verify_entry(imported, entry)
 
 
-def test_an_unreadable_bundle_is_refused_by_entry_name(tmp_path, made):
+def test_an_unreadable_bundle_cannot_be_imported(tmp_path):
+    from curamoir.git_guard import GitGuardError
     bad = tmp_path / "bad.bundle"
     bad.write_bytes(b"not a bundle")
-    with pytest.raises(BundleError, match=r"e1"):
-        checkout(bad, _entry(tmp_path, made), tmp_path / "checkout")
+    with pytest.raises(GitGuardError):
+        import_bundle(bad, tmp_path / "imported")
 
 
 @pytest.mark.skipif(os.environ.get("CURAMOIR_CORPUS_FETCH") != "1",
@@ -220,7 +229,6 @@ def test_the_real_corpus_v1_bundles_fetch_and_every_entry_checks_out(tmp_path):
     for repo, path in paths.items():
         dest = tmp_path / repo
         dest.mkdir()
-        from curamoir.gate.bundles import import_bundle
         import_bundle(path, dest)
         repos[repo] = dest
     verified, unavailable = [], []

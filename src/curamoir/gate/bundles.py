@@ -16,11 +16,14 @@ response longer than ``bundles.json`` says (or one that never ends) cannot
 fill the disk. A size or sha256 mismatch removes the temporary file; only a
 verified file is moved into place (``os.replace``).
 
-**Checkout.** The bundle is fetched into a fresh repository with git_guard's
-hardened git, under ``refs/corpus/*``. The entry's synthetic base and head must
-exist there and their trees must equal the recorded ``base_tree`` and
-``tree_sha``, since the tree is what the recorded gate reviewed. Then the head
-is checked out detached. Any failure is a BundleError naming the entry.
+**Import and verify.** The bundle is fetched into a fresh repository with
+git_guard's hardened git (``import_bundle``), once per repository. Before an
+entry is reviewed, its synthetic base and head must exist there and their
+trees must equal the recorded ``base_tree`` and ``tree_sha``, since the tree is
+what the recorded gate reviewed (``verify_entry``); a failure is a BundleError
+naming the entry. The reviewers' checkout is then a git_guard sandbox cloned
+from that repository at the synthetic head (gate/replay.py), the same kind
+of clone the gate reviews in.
 """
 
 from __future__ import annotations
@@ -177,13 +180,15 @@ def _sha(entry: Entry, key: str) -> str:
 
 
 def import_bundle(bundle_path: Path, dest: Path) -> None:
-    """A fresh repository at ``dest`` holding every ref of the bundle under
-    ``refs/corpus/``. GitGuardError on failure."""
+    """A fresh repository at ``dest`` holding every ref of the bundle as a
+    branch under ``corpus/`` (``refs/heads/corpus/...``), so a clone of it
+    (git_guard.prepare_sandbox, the reviewers' checkout) carries every
+    commit. GitGuardError on failure."""
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     git(dest, "init", "-q")
     git(dest, "fetch", "-q", "--end-of-options", str(Path(bundle_path).resolve()),
-        "refs/*:refs/corpus/*", timeout=GIT_TIMEOUT)
+        "refs/*:refs/heads/corpus/*", timeout=GIT_TIMEOUT)
 
 
 def _tree(repo: Path, commit: str) -> str | None:
@@ -208,19 +213,3 @@ def verify_entry(repo_path: Path, entry: Entry) -> None:
                                   f"{tree_key} {tree}")
     except GitGuardError as err:
         raise BundleError(f"{entry.name}: {err}") from err
-
-
-def checkout(bundle_path: Path, entry: Entry, dest: Path) -> tuple[str, str]:
-    """The entry's synthetic head checked out (detached) at ``dest``, after
-    its base and head are verified; returns ``(synthetic_base, synthetic_head)``."""
-    base, head = _sha(entry, "synthetic_base"), _sha(entry, "synthetic_head")
-    try:
-        import_bundle(bundle_path, dest)
-    except GitGuardError as err:
-        raise BundleError(f"{entry.name}: the bundle could not be imported: {err}") from err
-    verify_entry(dest, entry)
-    try:
-        git(dest, "checkout", "-q", "--detach", head, timeout=GIT_TIMEOUT)
-    except GitGuardError as err:
-        raise BundleError(f"{entry.name}: checkout of {head} failed: {err}") from err
-    return base, head
