@@ -333,3 +333,114 @@ def test_an_entry_whose_bundle_cannot_be_matched_is_refused_with_nothing_fetched
     assert (code, state["state"]) == (3, "REFUSED")
     assert said in state["reason"]
     assert world.opener.calls == [] and world.reviewers.calls == []
+
+
+# ---- the provenance read's gaps (R5 pass 3): each test pins one rule
+
+
+def test_the_replay_estimate_is_five_gate_ceilings(world):
+    from curamoir.job_guard import per_run_estimate_usd
+    from curamoir.repo_config import strict_config
+    config = strict_config(world.root)
+    assert per_run_estimate_usd(config, "replay") == 5 * config["gate"]["per_run_ceiling_usd"]
+
+
+def test_a_month_that_holds_four_rounds_but_not_five_is_refused(world, capsys):
+    # 4 x $15 = $60 fits a $70 month; the tripwire's 5 x $15 = $75 does not.
+    path = world.root / ".curamoir" / "curamoir.yaml"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace("  monthly_ceiling_usd: 1000\n", "  monthly_ceiling_usd: 70\n"),
+                    encoding="utf-8")
+    code, state, _ = replay(world, capsys)
+    assert (code, state["state"]) == (3, "REFUSED")
+    assert "budget" in state["reason"].lower()
+    assert world.reviewers.calls == [] and world.opener.calls == []
+
+
+def test_a_corpus_with_fewer_than_five_eligible_entries_is_refused(world, capsys):
+    import shutil
+    shutil.rmtree(world.corpus / "e5")
+    code, state, _ = replay(world, capsys)
+    assert (code, state["state"]) == (3, "REFUSED")
+    assert state["reason"] == "the corpus has 4 entries the tripwire can take, not 5"
+    assert world.reviewers.calls == [] and world.opener.calls == []
+
+
+def test_an_unpriced_judge_model_refuses_the_tripwire_before_anything_runs(world, capsys):
+    # Every lens on the deep tier, so the cheap model is the judge's alone.
+    path = world.root / ".curamoir" / "curamoir.yaml"
+    text = path.read_text(encoding="utf-8")
+    assert "  cheap: claude-sonnet-5\n" in text
+    text = text.replace("  cheap: claude-sonnet-5\n", "  cheap: claude-unpriced-1\n")
+    text += "\ngate:\n  tiers:\n    clarity:\n      review: deep\n"
+    path.write_text(text, encoding="utf-8")
+    code, state, _ = replay(world, capsys, "--corpus", "e1")
+    assert state["state"] == "REVIEWED", state  # one entry: no judge, so no refusal
+    code, state, _ = replay(world, capsys)
+    assert (code, state["state"]) == (3, "REFUSED")
+    assert state["reason"].startswith("model 'claude-unpriced-1' is not in budget.prices")
+    assert [c for c in world.reviewers.calls if c[0] == "judge"] == []
+
+
+def test_an_oversized_reviewer_prompt_fails_the_entry_before_any_call(world, capsys,
+                                                                      monkeypatch):
+    from curamoir.gate import rounds as rounds_module
+    monkeypatch.setattr(rounds_module, "MAX_PROMPT_BYTES", 100)
+    code, state, _ = replay(world, capsys, "--corpus", "e1")
+    assert (code, state["state"]) == (1, "FAILED")
+    assert state["reason"].startswith("e1: the reviewer prompt is over the 100-byte bound")
+    assert world.reviewers.calls == []
+
+
+def test_an_unparsable_judge_reply_records_recall_as_unknown(world, capsys):
+    world.reviewers.judge = _judge_run("They look the same to me.", cost=0.01)
+    code, state, _ = replay(world, capsys)
+    assert (code, state["state"]) == (0, "PASSED")
+    verdict = json.loads((world.root / state["output"] / "tripwire.json").read_text())
+    assert verdict["recall"]["e1"] == {
+        "recorded": 4, "recalled": None,
+        "unknown": f"the judge's reply does not end in a {JUDGE_PREFIX} line"}
+
+
+def test_a_judge_call_that_never_started_leaves_the_ledger_measured(world, capsys):
+    from curamoir.fix_step import FixStepRun, ReviewStepRun
+    world.reviewers.judge = ReviewStepRun(FixStepRun(("claude",), None, "", ""), 0.0)
+    replay(world, capsys)
+    (line,) = ledger_lines(world.root)
+    assert line["cost_usd"] == pytest.approx(20 * 0.02)
+    assert isinstance(line["input_tokens"], int) and isinstance(line["output_tokens"], int)
+
+
+def test_a_round_stopped_after_a_call_started_keeps_its_raw_output_and_unmeasured_spend(
+        world, capsys, monkeypatch):
+    import threading
+    import time
+    answered = threading.Event()
+    reviewers = world.reviewers
+
+    def interrupting(sandbox, prompt, model, **options):
+        if "lens clarity" in prompt:
+            answered.wait(30)
+            time.sleep(0.3)  # correctness's attempt is kept by now
+            raise KeyboardInterrupt
+        run = reviewers(sandbox, prompt, model, **options)
+        if "lens correctness" in prompt:
+            answered.set()
+        return run
+
+    monkeypatch.setattr(replay_job, "RUN_REVIEW", interrupting)
+    with pytest.raises(KeyboardInterrupt):
+        main(["run", "replay", "--repo", str(world.root), "--corpus", "e1"])
+    (line,) = capsys.readouterr().out.splitlines()
+    state = json.loads(line)
+    assert state["state"] == "FAILED" and state["reason"].startswith("KeyboardInterrupt")
+    out = world.root / state["output"] / "e1"
+    raw = json.loads((out / "raw.json").read_text())
+    assert "R5-FINDINGS" in raw["correctness"][0]["report_text"]
+    spend = json.loads((out / "spend.json").read_text())
+    assert spend["stopped"] is True
+    assert not (out / "round.json").exists()
+    # A call started, so the spend is unmeasured, never $0 and never absent.
+    (ledger,) = ledger_lines(world.root)
+    assert (ledger["input_tokens"], ledger["output_tokens"]) == ("unrecorded", "unrecorded")
+    assert ledger["model"] == "claude-opus-5" and "cost_usd" not in ledger

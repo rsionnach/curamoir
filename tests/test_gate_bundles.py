@@ -144,11 +144,34 @@ def test_a_non_https_url_is_refused(tmp_path):
         load_bundles(root)
 
 
-@pytest.mark.parametrize("over", [{"repo": "../x"}, {"release_tag": "a/b"},
-                                  {"sha256": "nothex"}, {"size": 0}, {"size": True}])
-def test_a_malformed_bundle_record_is_refused(tmp_path, over):
-    with pytest.raises(BundleError):
+@pytest.mark.parametrize("over, said", [
+    ({"repo": "../x"}, r"repo '\.\./x' is not a plain name"),
+    ({"release_tag": "a/b"}, r"demo: release_tag 'a/b' is not a plain name"),
+    ({"sha256": "nothex"}, r"demo: sha256 must be 64 lower-case hex digits"),
+    ({"size": 0}, r"demo: size must be a positive integer"),
+    ({"size": True}, r"demo: size must be a positive integer"),
+])
+def test_a_malformed_bundle_record_is_refused(tmp_path, over, said):
+    with pytest.raises(BundleError, match=said):
         load_bundles(_bundles_json(tmp_path, **over))
+
+
+def test_a_repo_listed_twice_is_refused(tmp_path):
+    root = _bundles_json(tmp_path)
+    data = json.loads((root / "bundles.json").read_text())
+    data["bundles"].append(dict(data["bundles"][0]))
+    (root / "bundles.json").write_text(json.dumps(data))
+    with pytest.raises(BundleError, match=r"demo is listed twice"):
+        load_bundles(root)
+
+
+def test_a_bundles_json_of_another_schema_version_is_refused(tmp_path):
+    root = _bundles_json(tmp_path)
+    data = json.loads((root / "bundles.json").read_text())
+    data["schema_version"] = 2
+    (root / "bundles.json").write_text(json.dumps(data))
+    with pytest.raises(BundleError, match=r"schema_version must be 1"):
+        load_bundles(root)
 
 
 def test_a_missing_field_is_refused(tmp_path):
@@ -194,7 +217,7 @@ def test_an_imported_bundle_verifies_the_entry_and_a_clone_has_its_commits(tmp_p
 
 def test_a_head_missing_from_the_bundle_is_refused_by_entry_name(tmp_path, made, imported):
     entry = _entry(tmp_path, made, synthetic_head="1" * 40)
-    with pytest.raises(BundleError, match=r"e1.*synthetic_head"):
+    with pytest.raises(BundleError, match=r"e1: synthetic_head 1{40} is not in the bundle"):
         verify_entry(imported, entry)
 
 
@@ -212,8 +235,18 @@ def test_a_base_tree_that_differs_is_refused(tmp_path, made, imported):
 
 def test_a_commit_given_as_an_option_is_refused(tmp_path, made, imported):
     entry = _entry(tmp_path, made, synthetic_head="--output=/tmp/x")
-    with pytest.raises(BundleError, match=r"e1.*synthetic_head"):
+    with pytest.raises(BundleError,
+                       match=r"e1: synthetic_head '--output=/tmp/x' is not a commit or tree id"):
         verify_entry(imported, entry)
+
+
+def test_a_git_failure_while_verifying_is_a_bundle_error_naming_the_entry(tmp_path, made):
+    from curamoir.git_guard import GitGuardError
+    entry = _entry(tmp_path, made)
+    not_a_repo = tmp_path / "missing"
+    with pytest.raises(BundleError, match=r"^e1: ") as raised:
+        verify_entry(not_a_repo, entry)
+    assert isinstance(raised.value.__cause__, GitGuardError)
 
 
 def test_an_unreadable_bundle_cannot_be_imported(tmp_path):
@@ -255,11 +288,13 @@ def test_a_truncated_http_body_is_a_bundle_error(tmp_path, made):
         def read(self, n=-1):
             raise http.client.IncompleteRead(b"partial", 10)
 
+        read1 = read  # _download reads with read1 when the response has it
+
     def opener(url, timeout=None):
         return Truncated(b"")
 
     cache = tmp_path / "cache"
-    with pytest.raises(BundleError, match="demo"):
+    with pytest.raises(BundleError, match=r"demo: download from .* failed: IncompleteRead"):
         fetch(_bundle(made), cache, opener=opener)
     assert _leftovers(cache) == []
 
@@ -310,12 +345,15 @@ def test_fetches_of_one_bundle_are_serialised_by_a_lock(tmp_path, made, monkeypa
     real = fcntl.flock
 
     def spy(fd, op):
-        taken.append(op)
+        stat = os.fstat(fd)
+        taken.append((op, (stat.st_dev, stat.st_ino)))
         return real(fd, op)
 
     monkeypatch.setattr(bundles_module.fcntl, "flock", spy)
     fetch(_bundle(made), cache, opener=Opener(made["data"]))
-    assert fcntl.LOCK_EX in taken
+    # The lock is the one file every run shares for this bundle, not one of its own.
+    shared = (cache / "corpus-v1" / ".demo.lock").stat()
+    assert taken == [(fcntl.LOCK_EX, (shared.st_dev, shared.st_ino))]
 
 
 def test_a_trickling_server_is_stopped_at_the_deadline_not_at_the_end(tmp_path, made,
@@ -365,3 +403,17 @@ def test_the_sweep_leaves_another_repos_partial_download_alone(tmp_path, made):
     other.write_bytes(b"in flight")
     fetch(_bundle(made), cache, opener=Opener(made["data"]))
     assert other.exists()
+
+
+def test_a_symlinked_cache_file_is_replaced_by_a_download(tmp_path, made):
+    cache = tmp_path / "cache"
+    elsewhere = tmp_path / "elsewhere.bundle"
+    elsewhere.write_bytes(made["data"])  # verifies: right size and sha256
+    dest = cache / "corpus-v1" / "demo.bundle"
+    dest.parent.mkdir(parents=True)
+    dest.symlink_to(elsewhere)
+    opener = Opener(made["data"])
+    assert fetch(_bundle(made), cache, opener=opener) == dest
+    assert len(opener.calls) == 1
+    assert not dest.is_symlink() and dest.read_bytes() == made["data"]
+    assert elsewhere.read_bytes() == made["data"]

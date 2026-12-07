@@ -9,6 +9,7 @@ over a two-commit bundle built here.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from types import SimpleNamespace
 
@@ -306,6 +307,14 @@ def test_recall_counts_location_mismatch_and_severity_shift():
                    "new_blocking": 1}
 
 
+def test_a_pair_against_a_recorded_finding_with_no_location_is_a_location_mismatch():
+    # Both unlocated: equal locations, still a mismatch, since there is nothing to match.
+    recorded = [_f("correctness", path=None, start=None, end=None, claim="r0")]
+    raised = [_f("correctness", path=None, start=None, end=None, claim="x0")]
+    assert recall(recorded, raised, [[0, 0]])["location_mismatch"] == [
+        {"recorded": 0, "raised": 0}]
+
+
 def _judge_run(text, cost=0.01):
     payload = claude_payloads.success(text, cost=cost)
     return ReviewStepRun(FixStepRun(("claude",), 0, json.dumps(payload), ""), 0.1)
@@ -320,17 +329,30 @@ class JudgeSeam:
         return self.run
 
 
-def test_a_judge_reply_that_does_not_parse_leaves_recall_unknown(tmp_path):
-    recorded, raised = [_f("correctness")], [_f("correctness")]
-    for text in ("They look the same to me.", "R5-EQUIVALENCE: {\"pairs\": [[0, 5]]}",
-                 "R5-EQUIVALENCE: {\"pairs\": [[0, 0], [0, 0]]}", "R5-EQUIVALENCE: [1]"):
-        judged = judge(recorded, raised, None, "model-cheap", runner=None,
-                       run_review=JudgeSeam(_judge_run(text)))
-        assert judged.pairs is None and judged.reason
-        assert judged.call is not None
-    entries = _entries(tmp_path)
-    verdict = check_tripwire(_runs(entries, _round1(**_speaking()), _round1()), entries)
-    assert verdict.passed
+_BAD_PAIR = r"the judge's pair .* is out of range, malformed or repeated"
+
+
+@pytest.mark.parametrize("text, said", [
+    ("They look the same to me.", r"does not end in a R5-EQUIVALENCE: line"),
+    ("R5-EQUIVALENCE: {pairs}", r"R5-EQUIVALENCE: line is not JSON"),
+    ("R5-EQUIVALENCE: [1]", r"has no pairs list"),
+    ('R5-EQUIVALENCE: {"pairs": 5}', r"has no pairs list"),
+    ('R5-EQUIVALENCE: {"pairs": [[0, 5]]}', _BAD_PAIR),
+    ('R5-EQUIVALENCE: {"pairs": [[5, 0]]}', _BAD_PAIR),
+    ('R5-EQUIVALENCE: {"pairs": [[0, 0], [0, 0]]}', _BAD_PAIR),
+    ('R5-EQUIVALENCE: {"pairs": [[0, 0], [0, 1]]}', _BAD_PAIR),
+    ('R5-EQUIVALENCE: {"pairs": [[0, 0], [1, 0]]}', _BAD_PAIR),
+    ('R5-EQUIVALENCE: {"pairs": [[true, 0]]}', _BAD_PAIR),
+    ('R5-EQUIVALENCE: {"pairs": [[0]]}', _BAD_PAIR),
+])
+def test_a_judge_reply_that_does_not_parse_leaves_recall_unknown(text, said):
+    # Two of each, so a repeat of one index alone is in range.
+    recorded = [_f("correctness", claim="r0"), _f("provenance", claim="r1")]
+    raised = [_f("correctness", claim="x0"), _f("provenance", claim="x1")]
+    judged = judge(recorded, raised, None, "model-cheap", runner=None,
+                   run_review=JudgeSeam(_judge_run(text)))
+    assert judged.pairs is None and judged.call is not None
+    assert judged.reason is not None and re.search(said, judged.reason), judged.reason
 
 
 def test_a_judge_reply_in_the_contract_gives_its_pairs():

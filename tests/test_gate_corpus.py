@@ -88,6 +88,49 @@ def test_a_planted_key_is_refused(tmp_path, plant, file, key):
         load_entry(entry)
 
 
+#: opensrm-oh27 is a real escape: its recorded.json carries an escaped list.
+ESCAPED = "opensrm-oh27"
+
+
+def _a_real_finding(r):
+    """A copy of the entry's first recorded finding, as a round holds it."""
+    return dict(next(rd for rd in r["rounds"] if rd["findings"])["findings"][0])
+
+
+@pytest.mark.parametrize("sample, plant, file, key", [
+    (SAMPLE, lambda m, r: m["counts"]["correctness"][0].update(session_id="abc"),
+     "meta.json", "session_id"),
+    (SAMPLE, lambda m, r: m["baseline"]["correctness"].update(session_id="abc"),
+     "meta.json", "session_id"),
+    (SAMPLE, lambda m, r: r.update(cross_repo_findings=[{**_a_real_finding(r),
+                                                         "session_id": "abc"}]),
+     "recorded.json", "session_id"),
+    (ESCAPED, lambda m, r: r["escaped"][0].update(session_id="abc"),
+     "recorded.json", "session_id"),
+])
+def test_a_planted_key_under_counts_baseline_or_a_finding_list_is_refused(
+        tmp_path, sample, plant, file, key):
+    entry = tmp_path / sample
+    shutil.copytree(REAL / sample, entry)
+    meta = json.loads((entry / "meta.json").read_text())
+    recorded = json.loads((entry / "recorded.json").read_text())
+    plant(meta, recorded)
+    (entry / "meta.json").write_text(json.dumps(meta))
+    (entry / "recorded.json").write_text(json.dumps(recorded))
+    with pytest.raises(CorpusError, match=rf"{sample}.*{file.replace('.', '[.]')}.*{key}"):
+        load_entry(entry)
+
+
+def test_a_real_finding_in_cross_repo_findings_is_accepted(tmp_path):
+    # The planted case above is refused for its key, not for the list itself.
+    entry = tmp_path / SAMPLE
+    shutil.copytree(REAL / SAMPLE, entry)
+    recorded = json.loads((entry / "recorded.json").read_text())
+    recorded["cross_repo_findings"] = [_a_real_finding(recorded)]
+    (entry / "recorded.json").write_text(json.dumps(recorded))
+    assert load_entry(entry).recorded["cross_repo_findings"] == [_a_real_finding(recorded)]
+
+
 def test_corpus_v2_keys_are_accepted(tmp_path):
     entry = tmp_path / SAMPLE
     shutil.copytree(REAL / SAMPLE, entry)
@@ -110,6 +153,22 @@ def test_a_missing_required_file_is_refused(tmp_path):
     entry = write_entry(tmp_path, "e1")
     (entry / "diff.patch").unlink()
     with pytest.raises(CorpusError, match=r"e1.*diff\.patch"):
+        load_entry(entry)
+
+
+def test_an_entry_file_that_is_a_symlink_is_refused(tmp_path):
+    entry = write_entry(tmp_path / "c", "e1")
+    elsewhere = tmp_path / "elsewhere.patch"
+    elsewhere.write_bytes((entry / "diff.patch").read_bytes())
+    (entry / "diff.patch").unlink()
+    (entry / "diff.patch").symlink_to(elsewhere)
+    with pytest.raises(CorpusError, match=r"e1: diff\.patch must be a regular file"):
+        load_entry(entry)
+
+
+def test_a_brief_that_is_not_utf8_is_refused(tmp_path):
+    entry = write_entry(tmp_path, "e1", brief=b"the brief \xff\xfe\n")
+    with pytest.raises(CorpusError, match=r"e1: brief\.md is not UTF-8"):
         load_entry(entry)
 
 
