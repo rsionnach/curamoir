@@ -147,11 +147,15 @@ def _download(bundle: Bundle, dest: Path, opener: Callable) -> None:
         with os.fdopen(fd, "wb") as out:
             try:
                 with opener(bundle.url, timeout=OPEN_TIMEOUT) as response:
+                    # read1 returns what one socket wait gave, so the
+                    # deadline is checked after every wait; read(n) would
+                    # block until n bytes came, however slowly.
+                    read = getattr(response, "read1", response.read)
                     while total < limit:
                         if _clock() - started > DOWNLOAD_DEADLINE:
                             raise BundleError(f"{bundle.repo}: download from {bundle.url} "
                                               f"passed its {DOWNLOAD_DEADLINE} s deadline")
-                        chunk = response.read(min(CHUNK, limit - total))
+                        chunk = read(min(CHUNK, limit - total))
                         if not chunk:
                             break
                         total += len(chunk)
@@ -191,8 +195,12 @@ def fetch(bundle: Bundle, cache: Path, *, opener: Callable = urllib.request.urlo
             if not dest.is_symlink() and dest.is_file() and _verified(dest, bundle):
                 return dest
             dest.unlink(missing_ok=True)
-        for stale in dest.parent.glob(f".{bundle.repo}.*.part"):
-            stale.unlink(missing_ok=True)
+        # Exactly this repo's: mkstemp's random part has no dot, so repo
+        # "a" never matches repo "a.b"'s ".a.b.<random>.part".
+        own = re.compile(rf"\.{re.escape(bundle.repo)}\.[a-z0-9_]+\.part")
+        for stale in dest.parent.iterdir():
+            if own.fullmatch(stale.name):
+                stale.unlink(missing_ok=True)
         _download(bundle, dest, opener)
     return dest
 

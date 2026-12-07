@@ -42,6 +42,11 @@ class Opener:
                 opener.read_bytes += len(chunk)
                 return chunk
 
+            def read1(self, n=-1):
+                chunk = super().read1(n)
+                opener.read_bytes += len(chunk)
+                return chunk
+
         return Response(self.data)
 
 
@@ -311,3 +316,52 @@ def test_fetches_of_one_bundle_are_serialised_by_a_lock(tmp_path, made, monkeypa
     monkeypatch.setattr(bundles_module.fcntl, "flock", spy)
     fetch(_bundle(made), cache, opener=Opener(made["data"]))
     assert fcntl.LOCK_EX in taken
+
+
+def test_a_trickling_server_is_stopped_at_the_deadline_not_at_the_end(tmp_path, made,
+                                                                       monkeypatch):
+    import http.client
+    import socket
+    import threading
+    import time as real_time
+
+    from curamoir.gate import bundles as bundles_module
+    monkeypatch.setattr(bundles_module, "DOWNLOAD_DEADLINE", 0.3)
+    ours, theirs = socket.socketpair()
+    stop = threading.Event()
+
+    def trickle():
+        theirs.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(made["data"]))
+        for byte in made["data"][:60]:  # 3 s of bytes, far past the deadline
+            if stop.is_set():
+                break
+            theirs.sendall(bytes([byte]))
+            real_time.sleep(0.05)
+        theirs.close()
+
+    sender = threading.Thread(target=trickle, daemon=True)
+    sender.start()
+
+    def opener(url, timeout=None):
+        response = http.client.HTTPResponse(ours)
+        response.begin()
+        return response
+
+    started = real_time.monotonic()
+    try:
+        with pytest.raises(BundleError, match="deadline"):
+            fetch(_bundle(made), tmp_path / "cache", opener=opener)
+        assert real_time.monotonic() - started < 1.5
+    finally:
+        stop.set()
+        sender.join(5)
+        ours.close()
+
+
+def test_the_sweep_leaves_another_repos_partial_download_alone(tmp_path, made):
+    cache = tmp_path / "cache"
+    other = cache / "corpus-v1" / f".{_bundle(made).repo}.b.k3x9q_2.part"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"in flight")
+    fetch(_bundle(made), cache, opener=Opener(made["data"]))
+    assert other.exists()
