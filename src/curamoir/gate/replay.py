@@ -204,7 +204,12 @@ def _pairs(text, n_recorded: int, n_raised: int):
     """The reply's pairs, or a reason they cannot be used."""
     if not isinstance(text, str):
         return None, "the judge gave no reply text"
-    lines = [line for line in findings.output_lines(text) if line.strip()]
+    # Blank around the line is forgiven, as findings._last_line forgives it
+    # for a reviewer's line, and so is a closing code fence after it.
+    lines = [line.strip(findings._BLANK) for line in findings.output_lines(text)]
+    lines = [line for line in lines if line]
+    while lines and set(lines[-1]) == {"`"}:
+        lines.pop()
     if not lines or not lines[-1].startswith(JUDGE_PREFIX):
         return None, f"the judge's reply does not end in a {JUDGE_PREFIX} line"
     try:

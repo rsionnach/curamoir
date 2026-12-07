@@ -187,3 +187,33 @@ def test_a_malformed_meta_shape_is_refused_by_name(tmp_path, extra, what):
     entry = write_entry(tmp_path, "e1", meta_extra=extra)
     with pytest.raises(CorpusError, match=rf"e1.*meta\.json.*{what}"):
         load_entry(entry)
+
+
+@pytest.mark.parametrize("file, plant, where", [
+    ("meta.json", lambda m, r: m.update(unavailable={"session_id": "s"}), "unavailable"),
+    ("meta.json", lambda m, r: m.update(record_repos=[{"notes": "n"}]), "record_repos"),
+    ("meta.json", lambda m, r: m["roster"].update(passes=[{"rulings": "r"}]), "passes"),
+    ("meta.json", lambda m, r: m.update(lens_order=[*m["lens_order"], {"notes": "n"}]),
+     "lens_order"),
+    ("meta.json", lambda m, r: next(iter(m["baseline"].values())).update(steps={"notes": 1}),
+     "steps"),
+    ("meta.json", lambda m, r: m["counts"].update({"session notes": []}), "session notes"),
+    ("meta.json", lambda m, r: m["baseline"].update({"notes": {}}), "notes"),
+    ("recorded.json", lambda m, r: r.update(iterations={"session_id": 1}), "session_id"),
+    ("recorded.json", lambda m, r: next(iter(r["iterations"].values())) is not None
+     and r["iterations"].update({next(iter(r["iterations"])): {"notes": 1}}), "iterations"),
+    ("recorded.json", lambda m, r: next(rd for rd in r["rounds"] if rd["findings"])[
+        "findings"][0].update(derived_from={"session": "s"}), "derived_from"),
+    ("recorded.json", lambda m, r: r["rounds"][0].update(recorded_iteration={"notes": 1}),
+     "recorded_iteration"),
+])
+def test_a_key_nested_under_a_value_is_refused(tmp_path, file, plant, where):
+    entry = tmp_path / SAMPLE
+    shutil.copytree(REAL / SAMPLE, entry)
+    meta = json.loads((entry / "meta.json").read_text())
+    recorded = json.loads((entry / "recorded.json").read_text())
+    plant(meta, recorded)
+    (entry / "meta.json").write_text(json.dumps(meta))
+    (entry / "recorded.json").write_text(json.dumps(recorded))
+    with pytest.raises(CorpusError, match=rf"{SAMPLE}.*{file.replace('.', '[.]')}.*{where}"):
+        load_entry(entry)

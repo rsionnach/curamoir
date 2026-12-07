@@ -58,7 +58,8 @@ def _bundle(made, **over):
 
 
 def _leftovers(cache):
-    return sorted(p.name for p in cache.rglob("*") if p.is_file())
+    """The cache's files, the per-bundle lock files aside."""
+    return sorted(p.name for p in cache.rglob("*") if p.is_file() and p.suffix != ".lock")
 
 
 def test_a_fetched_bundle_is_verified_and_cached(tmp_path, made):
@@ -256,3 +257,57 @@ def test_a_truncated_http_body_is_a_bundle_error(tmp_path, made):
     with pytest.raises(BundleError, match="demo"):
         fetch(_bundle(made), cache, opener=opener)
     assert _leftovers(cache) == []
+
+
+def test_a_cached_file_removed_by_another_run_is_fetched_not_a_crash(tmp_path, made,
+                                                                      monkeypatch):
+    from curamoir.gate import bundles as bundles_module
+    cache = tmp_path / "cache"
+    path = fetch(_bundle(made), cache, opener=Opener(made["data"]))
+    path.write_bytes(b"bad")
+    real = bundles_module._verified
+
+    def gone_meanwhile(p, b):
+        p.unlink()  # as another run removing the same bad file would
+        return real(p, b)
+
+    monkeypatch.setattr(bundles_module, "_verified", gone_meanwhile)
+    assert fetch(_bundle(made), cache, opener=Opener(made["data"])) == path
+    assert path.read_bytes() == made["data"]
+
+
+def test_stale_partial_downloads_are_removed_on_the_next_fetch(tmp_path, made):
+    cache = tmp_path / "cache"
+    stale = cache / "corpus-v1" / ".demo.abc123.part"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"x" * 100)
+    fetch(_bundle(made), cache, opener=Opener(made["data"]))
+    assert _leftovers(cache) == ["demo.bundle"]
+
+
+def test_a_download_past_its_deadline_is_stopped_and_removed(tmp_path, made, monkeypatch):
+    from curamoir.gate import bundles as bundles_module
+    clock = iter(range(0, 100_000, 1000))
+    monkeypatch.setattr(bundles_module, "_clock", lambda: next(clock))
+    monkeypatch.setattr(bundles_module, "CHUNK", 16)
+    cache = tmp_path / "cache"
+    with pytest.raises(BundleError, match=r"demo.*deadline"):
+        fetch(_bundle(made), cache, opener=Opener(made["data"]))
+    assert _leftovers(cache) == []
+
+
+def test_fetches_of_one_bundle_are_serialised_by_a_lock(tmp_path, made, monkeypatch):
+    import fcntl
+
+    from curamoir.gate import bundles as bundles_module
+    cache = tmp_path / "cache"
+    taken = []
+    real = fcntl.flock
+
+    def spy(fd, op):
+        taken.append(op)
+        return real(fd, op)
+
+    monkeypatch.setattr(bundles_module.fcntl, "flock", spy)
+    fetch(_bundle(made), cache, opener=Opener(made["data"]))
+    assert fcntl.LOCK_EX in taken

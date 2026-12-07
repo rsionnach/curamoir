@@ -28,12 +28,14 @@ of clone the gate reviews in.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import http.client
 import json
 import os
 import re
 import tempfile
+import time
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -44,6 +46,11 @@ from curamoir.gate.corpus import BUNDLES_FILE, Entry
 from curamoir.git_guard import GitGuardError, git
 
 OPEN_TIMEOUT = 60
+#: The whole download's bound: OPEN_TIMEOUT bounds each socket wait only, so
+#: a server that trickles a few bytes a minute would otherwise never end.
+DOWNLOAD_DEADLINE = 1800
+#: The clock the deadline reads (the tests' seam).
+_clock = time.monotonic
 CHUNK = 1024 * 1024
 #: A bundle import or checkout of a large repository takes longer than the
 #: default git bound.
@@ -136,10 +143,14 @@ def _download(bundle: Bundle, dest: Path, opener: Callable) -> None:
     tmp = Path(tmp_name)
     try:
         digest, total, limit = hashlib.sha256(), 0, bundle.size + 1
+        started = _clock()
         with os.fdopen(fd, "wb") as out:
             try:
                 with opener(bundle.url, timeout=OPEN_TIMEOUT) as response:
                     while total < limit:
+                        if _clock() - started > DOWNLOAD_DEADLINE:
+                            raise BundleError(f"{bundle.repo}: download from {bundle.url} "
+                                              f"passed its {DOWNLOAD_DEADLINE} s deadline")
                         chunk = response.read(min(CHUNK, limit - total))
                         if not chunk:
                             break
@@ -163,14 +174,26 @@ def _download(bundle: Bundle, dest: Path, opener: Callable) -> None:
 
 
 def fetch(bundle: Bundle, cache: Path, *, opener: Callable = urllib.request.urlopen) -> Path:
-    """The bundle's verified file in ``cache``, downloaded if absent or bad."""
+    """The bundle's verified file in ``cache``, downloaded if absent or bad.
+
+    The cache is the user's, shared by every repository and run, so the
+    check, the download and the replace are done under an exclusive flock
+    on ``<cache>/<release_tag>/.<repo>.lock``: two runs never download the
+    same bundle at once, and one never removes a file the other has just
+    verified. The kernel drops the lock when its holder dies. Under it, a
+    partial download a killed run left behind (``.<repo>.*.part``) is
+    removed."""
     dest = Path(cache) / bundle.release_tag / f"{bundle.repo}.bundle"
-    if dest.exists() or dest.is_symlink():
-        if not dest.is_symlink() and dest.is_file() and _verified(dest, bundle):
-            return dest
-        dest.unlink()
     dest.parent.mkdir(parents=True, exist_ok=True)
-    _download(bundle, dest, opener)
+    with open(dest.parent / f".{bundle.repo}.lock", "a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        if dest.exists() or dest.is_symlink():
+            if not dest.is_symlink() and dest.is_file() and _verified(dest, bundle):
+                return dest
+            dest.unlink(missing_ok=True)
+        for stale in dest.parent.glob(f".{bundle.repo}.*.part"):
+            stale.unlink(missing_ok=True)
+        _download(bundle, dest, opener)
     return dest
 
 

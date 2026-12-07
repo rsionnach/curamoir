@@ -312,3 +312,24 @@ def test_an_entry_with_no_started_call_leaves_the_runs_counts_measured():
     tally.add_round("e2", unstarted)
     fields = gate_job.ledger_fields(tally.summary(), "deep")
     assert (fields["input_tokens"], fields["output_tokens"], fields["cost_usd"]) == (100, 10, 0.5)
+
+
+def _edit_meta(world, name, change):
+    path = world.corpus / name / "meta.json"
+    meta = json.loads(path.read_text())
+    change(meta)
+    path.write_text(json.dumps(meta))
+
+
+@pytest.mark.parametrize("change, said", [
+    (lambda m: m.update(bundle=None, unavailable="no bundle was made"), "has no bundle"),
+    (lambda m: m["bundle"].update(repo="other"), "lists no bundle for other"),
+    (lambda m: m["bundle"].update(sha256="f" * 64), "is not the one"),
+])
+def test_an_entry_whose_bundle_cannot_be_matched_is_refused_with_nothing_fetched(
+        world, capsys, change, said):
+    _edit_meta(world, "e2", change)
+    code, state, _ = replay(world, capsys, "--corpus", "e2")
+    assert (code, state["state"]) == (3, "REFUSED")
+    assert said in state["reason"]
+    assert world.opener.calls == [] and world.reviewers.calls == []

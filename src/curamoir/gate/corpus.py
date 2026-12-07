@@ -11,7 +11,12 @@ repository content and reviewer findings only, never free-text notes, rulings
 or session fields from the source gate record. It is enforced as allow-lists
 (Rob's ruling D5): every key at every level is one the corpus contract names,
 and any other key refuses the entry, naming the entry, the file and the key.
-A deny-list would pass the next field nobody thought of. The lists are the
+A deny-list would pass the next field nobody thought of. Keys alone are not
+enough: a key could sit one level down, inside a value. So every value the
+check does not walk as one of the objects above must be a scalar or a list of
+scalars (``_plain``), and the three maps keyed by lens (``counts`` and
+``baseline`` in meta, ``iterations`` in recorded) take only names from that
+file's ``lens_order``. The lists are the
 corpus-v1 inventory plus the corpus-v2 additions the spec names
 (``reviewed_at`` on a round, ``path_changed_since_head`` on a finding) and a
 derived entry's ``bullet``.
@@ -109,9 +114,39 @@ def _keys(value: Any, allowed: frozenset, name: str, file: str, where: str) -> N
                           "(publication rule: repository content and reviewer findings only)")
 
 
+_SCALARS = (str, int, float, bool, type(None))
+
+
+def _plain(value: Any, name: str, file: str, where: str) -> None:
+    """A value the allow-lists do not walk: a scalar, or a list of scalars."""
+    items = value if isinstance(value, list) else [value]
+    if not all(isinstance(item, _SCALARS) for item in items):
+        raise CorpusError(f"{name}: {file}: {where} must be a value or a list of values, "
+                          "not an object (publication rule)")
+
+
+def _plain_fields(value: dict, skip: tuple, name: str, file: str, where: str) -> None:
+    for key, item in value.items():
+        if key not in skip:
+            _plain(item, name, file, f"{where}{key}")
+
+
+def _lens_map(value: Any, lens_order: Any, name: str, file: str, key: str) -> dict:
+    """A map keyed by lens: an object whose keys are all in ``lens_order``."""
+    if not isinstance(value, dict):
+        raise CorpusError(f"{name}: {file}: {key} must be an object")
+    known = set(lens_order) if isinstance(lens_order, list) else set()
+    for lens in value:
+        if lens not in known:
+            raise CorpusError(f"{name}: {file}: {key} key {lens!r} is not in lens_order "
+                              "(publication rule)")
+    return value
+
+
 def _check_meta(meta: Any, name: str) -> None:
     file = "meta.json"
     _keys(meta, META_KEYS, name, file, "the top level")
+    _plain_fields(meta, ("bundle", "roster", "counts", "baseline"), name, file, "")
     bundle = meta.get("bundle")
     if bundle is not None:
         _keys(bundle, BUNDLE_KEYS, name, file, "bundle")
@@ -120,32 +155,60 @@ def _check_meta(meta: Any, name: str) -> None:
                 raise CorpusError(f"{name}: {file}: bundle.{key} must be a non-empty string")
     if meta.get("roster") is not None:
         _keys(meta["roster"], ROSTER_KEYS, name, file, "roster")
-    for key in ("counts", "baseline"):
-        if meta.get(key) is not None and not isinstance(meta[key], dict):
-            raise CorpusError(f"{name}: {file}: {key} must be an object")
-    for lens, reviews in (meta.get("counts") or {}).items():
+        _plain_fields(meta["roster"], (), name, file, "roster.")
+    lens_order = meta.get("lens_order")
+    counts = meta.get("counts")
+    for lens, reviews in (_lens_map(counts, lens_order, name, file, "counts")
+                          if counts is not None else {}).items():
         if not isinstance(reviews, list):
             raise CorpusError(f"{name}: {file}: counts.{lens} must be a list")
         for i, count in enumerate(reviews):
             _keys(count, COUNT_KEYS, name, file, f"counts.{lens}[{i}]")
-    for lens, base in (meta.get("baseline") or {}).items():
+            _plain_fields(count, (), name, file, f"counts.{lens}[{i}].")
+    baseline = meta.get("baseline")
+    for lens, base in (_lens_map(baseline, lens_order, name, file, "baseline")
+                       if baseline is not None else {}).items():
         _keys(base, BASELINE_KEYS, name, file, f"baseline.{lens}")
+        _plain_fields(base, (), name, file, f"baseline.{lens}.")
 
 
 def _check_recorded(recorded: Any, name: str) -> None:
     file = "recorded.json"
     _keys(recorded, RECORDED_KEYS, name, file, "the top level")
-    for i, review in enumerate(recorded.get("rounds") or []):
+    _plain_fields(recorded, ("rounds", "cross_repo_findings", "escaped", "iterations"), name,
+                  file, "")
+    if recorded.get("iterations") is not None:
+        iterations = _lens_map(recorded["iterations"], recorded.get("lens_order"), name, file,
+                               "iterations")
+        _plain_fields(iterations, (), name, file, "iterations.")
+    for i, review in enumerate(_list(recorded.get("rounds"), name, file, "rounds")):
         where = f"rounds[{i}]"
         _keys(review, ROUND_KEYS, name, file, where)
+        _plain_fields(review, ("counts", "findings"), name, file, f"{where}.")
         if review.get("counts") is not None:
             _keys(review["counts"], COUNT_KEYS, name, file, f"{where}.counts")
-        for j, found in enumerate(review.get("findings") or []):
-            _keys(found, FINDING_KEYS, name, file, f"{where}.findings[{j}]")
-    for j, found in enumerate(recorded.get("cross_repo_findings") or []):
-        _keys(found, FINDING_KEYS, name, file, f"cross_repo_findings[{j}]")
-    for j, found in enumerate(recorded.get("escaped") or []):
-        _keys(found, ESCAPED_KEYS, name, file, f"escaped[{j}]")
+            _plain_fields(review["counts"], (), name, file, f"{where}.counts.")
+        for j, found in enumerate(_list(review.get("findings"), name, file,
+                                        f"{where}.findings")):
+            _finding_keys(found, FINDING_KEYS, name, file, f"{where}.findings[{j}]")
+    for j, found in enumerate(_list(recorded.get("cross_repo_findings"), name, file,
+                                    "cross_repo_findings")):
+        _finding_keys(found, FINDING_KEYS, name, file, f"cross_repo_findings[{j}]")
+    for j, found in enumerate(_list(recorded.get("escaped"), name, file, "escaped")):
+        _finding_keys(found, ESCAPED_KEYS, name, file, f"escaped[{j}]")
+
+
+def _list(value: Any, name: str, file: str, where: str) -> list:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise CorpusError(f"{name}: {file}: {where} must be a list or null")
+    return value
+
+
+def _finding_keys(found: Any, allowed: frozenset, name: str, file: str, where: str) -> None:
+    _keys(found, allowed, name, file, where)
+    _plain_fields(found, (), name, file, f"{where}.")
 
 
 def _json(path: Path, name: str) -> Any:

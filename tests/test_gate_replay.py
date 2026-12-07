@@ -359,3 +359,14 @@ def test_the_judge_is_capped_and_sees_no_reviewer_prose():
     assert model == "model-cheap"
     assert sentinel not in prompt and sentinel not in judge_prompt(recorded, raised)
     assert "R5-EQUIVALENCE" in prompt
+
+
+@pytest.mark.parametrize("text", [
+    'ok\n  R5-EQUIVALENCE: {"pairs": [[0, 0]]}',
+    'ok\n```\nR5-EQUIVALENCE: {"pairs": [[0, 0]]}\n```\n',
+    'R5-EQUIVALENCE: {"pairs": [[0, 0]]}\t\n\n',
+])
+def test_a_judge_line_with_blank_around_it_or_a_closing_fence_is_read(text):
+    judged = judge([_f("correctness")], [_f("correctness")], None, "m", runner=None,
+                   run_review=JudgeSeam(_judge_run(text)))
+    assert judged.pairs == [[0, 0]], judged.reason
