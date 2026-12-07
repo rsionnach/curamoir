@@ -265,23 +265,13 @@ def _prepare(repo, run, state, *, bead, base, head, brief):
         loaded = lenses.load_all()
     except lenses.LensError as error:
         _refuse(run, state, Reason.GUARD_ERROR, f"the lens files cannot be used: {error}")
-    gate = config["gate"]
-    tiers = {name: gate["tiers"][name]["review"] for name in lenses.LENS_NAMES}
-    models = {name: config["models"][tier] for name, tier in tiers.items()}
     prices = budget.PriceTable(config["budget"]["prices"])
-    for model in sorted(set(models.values()) | {config["models"]["deep"]}):
-        try:
-            prices.cost(model, 0, 0)
-        except budget.UnknownModel:
-            _refuse(run, state, Reason.BUDGET, f"model {model!r} is not in budget.prices, so "
-                                               "round 1 cannot be priced before it runs")
-    dispatches = [
-        rounds.Dispatch(lens, models[name], tiers[name],
-                        rounds.review_prompt(
-                            lens, bead=bead, base=state["base"], head=state["head"],
-                            diff_path=rounds.REVIEW_DIFF_PATH,
-                            brief_path=rounds.REVIEW_BRIEF_PATH if brief_text else None))
-        for name, lens in loaded.items()]
+    unpriced = unpriced_model(config, prices)
+    if unpriced is not None:
+        _refuse(run, state, Reason.BUDGET, f"model {unpriced!r} is not in budget.prices, so "
+                                           "round 1 cannot be priced before it runs")
+    dispatches = review_dispatches(loaded, config, bead=bead, base=state["base"],
+                                   head=state["head"], brief=bool(brief_text))
     oversized = rounds.oversized_prompt(dispatches)
     if oversized is not None:
         _refuse(run, state, Reason.GUARD_ERROR, oversized)
@@ -312,6 +302,54 @@ def _prepare(repo, run, state, *, bead, base, head, brief):
                 f"{recovery}")
     return {"config": config, "prices": prices, "brief": brief_text, "path": path,
             "dispatches": dispatches}
+
+
+def _review_models(config) -> tuple[dict, dict]:
+    """Each lens's review tier and the model it maps to (gate.tiers, models)."""
+    tiers = {name: config["gate"]["tiers"][name]["review"] for name in lenses.LENS_NAMES}
+    return tiers, {name: config["models"][tier] for name, tier in tiers.items()}
+
+
+def unpriced_model(config, prices):
+    """The first model round 1 would use (or the ledger line names) that
+    budget.prices does not price, or None."""
+    _, models = _review_models(config)
+    for model in sorted(set(models.values()) | {config["models"]["deep"]}):
+        try:
+            prices.cost(model, 0, 0)
+        except budget.UnknownModel:
+            return model
+    return None
+
+
+def review_dispatches(loaded, config, *, bead, base, head, brief: bool) -> list:
+    """Round 1's dispatches: one per loaded lens, at its tier's model, with
+    the prompt naming the review files (rounds.REVIEW_DIFF_PATH, and
+    rounds.REVIEW_BRIEF_PATH when there is a brief). Shared with the corpus
+    replay (gate/replay.py), so a change here reaches both."""
+    tiers, models = _review_models(config)
+    return [
+        rounds.Dispatch(lens, models[name], tiers[name],
+                        rounds.review_prompt(
+                            lens, bead=bead, base=base, head=head,
+                            diff_path=rounds.REVIEW_DIFF_PATH,
+                            brief_path=rounds.REVIEW_BRIEF_PATH if brief else None))
+        for name, lens in loaded.items()]
+
+
+def plan_round1(run, config, prices, dispatches, given_bytes, notice):
+    """Round 1's budget pre-check (module docstring, "The budget pre-check"
+    and "The caps"): the estimate, then the caps plan_caps gives for what
+    the run may spend. ``plan.refusal`` is the BUDGET sentence, or None.
+    Shared with the corpus replay. Every model must be priced first
+    (unpriced_model), so turn_headroom cannot raise here."""
+    estimate = rounds.estimate_round1(dispatches, given_bytes, prices)
+    remaining, exhausted = _remaining(run, config, prices, notice)
+    headroom = {d.lens.name: budget.turn_headroom(prices, d.model) for d in dispatches}
+    floors = rounds.round1_floors(dispatches, estimate, given_bytes)
+    plan = rounds.plan_caps(floors, remaining, headroom, exhausted=exhausted,
+                            needs=rounds.needs_per_deep_lens(floors, dispatches))
+    return plan, estimate
 
 
 def _tracked_review_paths(repo, head: str) -> list:
@@ -495,13 +533,8 @@ def _round1(repo, run, state, trees, settings, *, bead, base, head, notice):
     # Built (and size-checked) in _prepare, naming the files written above.
     dispatches = settings["dispatches"]
     prices = settings["prices"]
-    estimate = rounds.estimate_round1(dispatches, given_bytes, prices)
-    remaining, exhausted = _remaining(run, config, prices, notice)
-    # Every model was priced in _prepare, so turn_headroom cannot raise here.
-    headroom = {d.lens.name: budget.turn_headroom(prices, d.model) for d in dispatches}
-    floors = rounds.round1_floors(dispatches, estimate, given_bytes)
-    plan = rounds.plan_caps(floors, remaining, headroom, exhausted=exhausted,
-                            needs=rounds.needs_per_deep_lens(floors, dispatches))
+    # Every model was priced in _prepare.
+    plan, estimate = plan_round1(run, config, prices, dispatches, given_bytes, notice)
     over = plan.refusal
     if over is not None:
         try:

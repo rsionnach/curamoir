@@ -188,6 +188,7 @@ from curamoir.config import (
     session_transcript,
     transcript_fields,
 )
+from curamoir.gate.corpus import TRIPWIRE_COUNT
 from curamoir.job_run import REFUSED, JobRun
 from curamoir.ledger import repo_ledger
 from curamoir.repo_config import strict_config
@@ -383,14 +384,20 @@ def skip_sync(run):
 #: guard, by job; every job not named uses budget.per_run_ceiling_usd. The
 #: gate has its own ceiling (Rob, 2026-12-01, cm-8ap.29): a gate run is
 #: allowed to spend gate.per_run_ceiling_usd, so that is what it projects.
-PER_RUN_ESTIMATE_KEYS = {"gate": ("gate", "per_run_ceiling_usd")}
+PER_RUN_ESTIMATE_KEYS = {"gate": ("gate", "per_run_ceiling_usd"),
+                         "replay": ("gate", "per_run_ceiling_usd")}
 DEFAULT_PER_RUN_ESTIMATE_KEY = ("budget", "per_run_ceiling_usd")
+#: How many of its per-run ceilings a job's run may spend: the replay runs
+#: the gate's round 1 on the tripwire's five entries (cm-8ap.12, Rob
+#: 2026-12-06), so a month that cannot hold all five is refused up front.
+PER_RUN_ESTIMATE_RUNS = {"replay": TRIPWIRE_COUNT}
 
 
 def per_run_estimate_usd(config, job):
-    """The Budget guard's per-run estimate for `job` (PER_RUN_ESTIMATE_KEYS)."""
+    """The Budget guard's per-run estimate for `job` (PER_RUN_ESTIMATE_KEYS,
+    times PER_RUN_ESTIMATE_RUNS)."""
     section, key = PER_RUN_ESTIMATE_KEYS.get(job, DEFAULT_PER_RUN_ESTIMATE_KEY)
-    return config[section][key]
+    return config[section][key] * PER_RUN_ESTIMATE_RUNS.get(job, 1)
 
 
 def job_gateway(repo, open_pr_listing, *, lock, now=None, repo_labels=None,

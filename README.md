@@ -201,7 +201,13 @@ throwaway worktree and checking that its tests fail
 the R5 gate's thin slice, run in shadow beside the bridge: round 0 in the OS
 sandbox, then the four round-1 reviewers at once, recorded under
 `.curamoir/state/r5/<bead>/`. It has no fixer and no verdict that gates
-anything.
+anything. Nor has `curamoir run replay`, which runs that round 1 on entries of
+the replay corpus (`fixtures/r5-replay/`): by default the R5-R58 tripwire's
+five, with its verdict (exit 0 passed, 1 failed), or one entry with
+`--corpus <name>`. It fetches the corpus bundles once into
+`~/.cache/curamoir/corpus/`, writes under `.curamoir/state/replay/`, and
+spends: every reviewer is a real `claude -p` call under the gate's caps, and
+the budget guard counts a run as five gate runs.
 
 ## Guardrails
 
