@@ -286,3 +286,15 @@ def test_a_review_file_failure_before_any_call_records_no_unmeasured_spend(world
     code, state, _ = replay(world, capsys, "--corpus", "e1")
     assert (code, state["state"]) == (1, "FAILED")
     assert "input_tokens" not in ledger_lines(world.root)[-1]
+
+
+def test_a_round_in_which_no_reviewer_started_records_no_unmeasured_spend(world, capsys,
+                                                                          monkeypatch):
+    def never_started(*args, **kwargs):
+        raise OSError("the reviewer could not be launched")
+
+    monkeypatch.setattr(replay_job, "RUN_REVIEW", never_started)
+    _, state, _ = replay(world, capsys, "--corpus", "e1")
+    assert state["state"] == "REVIEWED"
+    line = ledger_lines(world.root)[-1]
+    assert "input_tokens" not in line and "output_tokens" not in line, line

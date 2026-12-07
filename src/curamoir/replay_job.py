@@ -372,8 +372,10 @@ def _ledger(run, tally, config) -> dict:
     """The run's cost fields so far (gate_job.ledger_fields over every
     call), noted on the run in place of the provisional note."""
     fields = gate_job.ledger_fields(tally.summary(), config["models"]["deep"])
+    # Unconditionally, as the gate does: when no call started, fields is
+    # empty and the provisional note goes with nothing in its place.
+    run.unnote(*(gate_job.LEDGER_COST_FIELDS - fields.keys()))
     if fields:
-        run.unnote(*(gate_job.LEDGER_COST_FIELDS - fields.keys()))
         run.note(**fields)
     return fields
 
