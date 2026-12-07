@@ -112,10 +112,17 @@ def _keys(value: Any, allowed: frozenset, name: str, file: str, where: str) -> N
 def _check_meta(meta: Any, name: str) -> None:
     file = "meta.json"
     _keys(meta, META_KEYS, name, file, "the top level")
-    if meta.get("bundle") is not None:
-        _keys(meta["bundle"], BUNDLE_KEYS, name, file, "bundle")
+    bundle = meta.get("bundle")
+    if bundle is not None:
+        _keys(bundle, BUNDLE_KEYS, name, file, "bundle")
+        for key in sorted(BUNDLE_KEYS):
+            if not (isinstance(bundle.get(key), str) and bundle[key]):
+                raise CorpusError(f"{name}: {file}: bundle.{key} must be a non-empty string")
     if meta.get("roster") is not None:
         _keys(meta["roster"], ROSTER_KEYS, name, file, "roster")
+    for key in ("counts", "baseline"):
+        if meta.get(key) is not None and not isinstance(meta[key], dict):
+            raise CorpusError(f"{name}: {file}: {key} must be an object")
     for lens, reviews in (meta.get("counts") or {}).items():
         if not isinstance(reviews, list):
             raise CorpusError(f"{name}: {file}: counts.{lens} must be a list")

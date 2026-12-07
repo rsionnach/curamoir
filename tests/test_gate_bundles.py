@@ -240,3 +240,19 @@ def test_the_real_corpus_v1_bundles_fetch_and_every_entry_checks_out(tmp_path):
         verified.append(entry.name)
     assert unavailable == ["opensrm-jmy.7"]
     assert len(verified) == 133
+
+
+def test_a_truncated_http_body_is_a_bundle_error(tmp_path, made):
+    import http.client
+
+    class Truncated(io.BytesIO):
+        def read(self, n=-1):
+            raise http.client.IncompleteRead(b"partial", 10)
+
+    def opener(url, timeout=None):
+        return Truncated(b"")
+
+    cache = tmp_path / "cache"
+    with pytest.raises(BundleError, match="demo"):
+        fetch(_bundle(made), cache, opener=opener)
+    assert _leftovers(cache) == []

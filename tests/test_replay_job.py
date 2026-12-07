@@ -256,3 +256,33 @@ def test_the_run_directory_is_gone_after_the_run(world, capsys):
 def test_the_state_line_is_printed_for_every_outcome(world, capsys, extra, expected):
     _, state, _ = replay(world, capsys, *extra)
     assert state["job"] == "replay" and state["state"] == expected
+
+
+@pytest.mark.parametrize("extra", [(), ("--corpus", "e1")])
+def test_a_stop_before_any_call_records_no_unmeasured_spend(world, capsys, monkeypatch, extra):
+    real = gate_job.plan_round1
+
+    def refused(*args, **kwargs):
+        plan, estimate = real(*args, **kwargs)
+        return replace(plan, refusal="round 1 needs more than this run may spend"), estimate
+
+    monkeypatch.setattr(gate_job, "plan_round1", refused)
+    code, state, _ = replay(world, capsys, *extra)
+    assert (code, state["state"]) == (3, "BUDGET")
+    assert world.reviewers.calls == []
+    line = ledger_lines(world.root)[-1]
+    assert "input_tokens" not in line and "output_tokens" not in line, line
+
+
+def test_a_review_file_failure_before_any_call_records_no_unmeasured_spend(world, capsys,
+                                                                           monkeypatch):
+    from curamoir.gate import replay as replay_module
+    from curamoir.gate import rounds as rounds_module
+
+    def broken(*args, **kwargs):
+        raise rounds_module.ReviewFileError("planted")
+
+    monkeypatch.setattr(replay_module, "prepare_entry", broken)
+    code, state, _ = replay(world, capsys, "--corpus", "e1")
+    assert (code, state["state"]) == (1, "FAILED")
+    assert "input_tokens" not in ledger_lines(world.root)[-1]

@@ -39,9 +39,10 @@ partial tripwire proves nothing. Each entry's round 1 then has the gate's
 own pre-check and caps (gate_job.plan_round1): an entry refused there stops
 the run BUDGET, keeping what the entries before it wrote. The judge's calls
 are capped at replay.JUDGE_CAP_USD. The run's one ledger line sums every
-call, reviewers and judge, and names ``models.deep``; before the first call
-a provisional line (counts UNRECORDED) is noted, as the gate does, so a run
-stopped part-way reads as unmeasured spend, never as $0.
+call, reviewers and judge, and names ``models.deep``; before each entry's
+round a provisional note (counts UNRECORDED) is made, as the gate makes it,
+so a run stopped part-way reads as unmeasured spend, never as $0, and a run
+that stops before any call notes no spend at all.
 """
 
 from __future__ import annotations
@@ -249,8 +250,6 @@ def _in_run_directory(repo, run, state, trees, entries, files, config, prices, l
     run_review = RUN_REVIEW or fix_step.run_review_step
     tally = _Tally()
     runs, recalls = [], {}
-    run.note(input_tokens=budget.UNRECORDED, output_tokens=budget.UNRECORDED,
-             model=config["models"]["deep"])
     for entry in entries:
         base, head = entry.meta["synthetic_base"], entry.meta["synthetic_head"]
         try:
@@ -269,6 +268,12 @@ def _in_run_directory(repo, run, state, trees, entries, files, config, prices, l
             _refuse(run, state, Reason.BUDGET, f"{entry.name}: {plan.refusal}; the entries "
                                                "before it are written", kind="BUDGET",
                     **_ledger(run, tally, config))
+        # Provisional, as the gate notes it, only now that a reviewer may
+        # spend: a run stopped or crashed in this entry's round reads as
+        # spend nobody measured, never as $0, and a stop before any call
+        # notes nothing. Replaced by the tally when the round returns.
+        run.note(input_tokens=budget.UNRECORDED, output_tokens=budget.UNRECORDED,
+                 model=config["models"]["deep"])
         kept, kept_calls = {}, {}
         try:
             result = replay.run_entry(sandbox, dispatches, head=head, caps=plan.caps,

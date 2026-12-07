@@ -29,6 +29,7 @@ of clone the gate reviews in.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -145,7 +146,8 @@ def _download(bundle: Bundle, dest: Path, opener: Callable) -> None:
                         total += len(chunk)
                         digest.update(chunk)
                         out.write(chunk)
-            except (OSError, ValueError) as err:
+            except (OSError, ValueError, http.client.HTTPException) as err:
+                # HTTPException: a body cut short (IncompleteRead) is not an OSError.
                 raise BundleError(f"{bundle.repo}: download from {bundle.url} failed: "
                                   f"{err}") from err
         if total != bundle.size:

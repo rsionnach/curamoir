@@ -175,3 +175,15 @@ def test_later_iterations_and_minor_findings_do_not_score(tmp_path):
         "correctness": [], "edge_cases": [], "provenance": [], "clarity": []}
     assert [f["severity"] for f in first_review_blocking(entries[1])["edge_cases"]] == [
         "IMPORTANT"]
+
+
+@pytest.mark.parametrize("extra, what", [
+    ({"counts": ["x"]}, "counts"), ({"baseline": ["x"]}, "baseline"),
+    ({"counts": {"correctness": "x"}}, "counts"), ({"roster": ["x"]}, "roster"),
+    ({"bundle": {"sha256": "0" * 64}}, "bundle"), ({"bundle": {"repo": "demo"}}, "bundle"),
+    ({"bundle": {"repo": 3, "sha256": "0" * 64}}, "bundle"),
+])
+def test_a_malformed_meta_shape_is_refused_by_name(tmp_path, extra, what):
+    entry = write_entry(tmp_path, "e1", meta_extra=extra)
+    with pytest.raises(CorpusError, match=rf"e1.*meta\.json.*{what}"):
+        load_entry(entry)
