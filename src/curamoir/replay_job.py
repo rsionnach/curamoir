@@ -344,6 +344,12 @@ class _Tally:
         self.usages: list = []
 
     def add_round(self, name, result):
+        attempts_ = [a for tried in result.raw.values() for a in tried]
+        if result.cost_usd == 0 and all(a.get("payload") is None for a in attempts_):
+            # No call started (ledger_fields' test): nothing spent, and its
+            # all-None usage must not make the measured rounds' totals
+            # unknown.
+            return
         for lens, attempts in result.raw.items():
             self.raw[f"{name}/{lens}"] = attempts
         self.costs.append(result.cost_usd)

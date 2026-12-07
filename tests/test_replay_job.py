@@ -298,3 +298,17 @@ def test_a_round_in_which_no_reviewer_started_records_no_unmeasured_spend(world,
     assert state["state"] == "REVIEWED"
     line = ledger_lines(world.root)[-1]
     assert "input_tokens" not in line and "output_tokens" not in line, line
+
+
+def test_an_entry_with_no_started_call_leaves_the_runs_counts_measured():
+    measured = SimpleNamespace(raw={"correctness": [{"payload": {"x": 1}}]}, cost_usd=0.5,
+                               usage={"input_tokens": 100, "output_tokens": 10,
+                                      "cache_creation_input_tokens": 0,
+                                      "cache_read_input_tokens": 0})
+    unstarted = SimpleNamespace(raw={"correctness": [{"payload": None}]}, cost_usd=0,
+                                usage=dict.fromkeys(measured.usage))
+    tally = replay_job._Tally()
+    tally.add_round("e1", measured)
+    tally.add_round("e2", unstarted)
+    fields = gate_job.ledger_fields(tally.summary(), "deep")
+    assert (fields["input_tokens"], fields["output_tokens"], fields["cost_usd"]) == (100, 10, 0.5)
